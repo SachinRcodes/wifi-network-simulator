@@ -731,7 +731,6 @@ if isinstance(editor_result, dict):
 
         if event_type == "select":
             st.session_state.selected_wall_index = selected_from_canvas
-            st.session_state.wall_selector = selected_from_canvas
             st.rerun()
         elif event_type == "change":
             safe_routers = list(st.session_state.router_positions)
@@ -751,7 +750,6 @@ if isinstance(editor_result, dict):
                 st.session_state.wall_segments = incoming_walls
                 st.session_state.router_positions = safe_routers
                 st.session_state.selected_wall_index = selected_from_canvas
-                st.session_state.wall_selector = selected_from_canvas
                 st.session_state.canvas_version += 1
                 st.rerun()
 
