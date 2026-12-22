@@ -77,6 +77,58 @@ def make_wall(x1, y1, x2, y2, material=DEFAULT_MATERIAL, thickness=None,
     }
 
 
+def build_demo_houses():
+    """Return editable sample homes. These are illustrative floor plans, not blueprints."""
+    return {
+        "Compact apartment": {
+            "width": 12.0,
+            "height": 9.0,
+            "description": "A compact apartment with a bedroom, living area, and a separated kitchen/bathroom zone.",
+            "walls": [
+                make_wall(4.2, 0.4, 4.2, 8.6, "Drywall", 0.15, True, 0.53, 0.90),
+                make_wall(4.2, 5.1, 11.6, 5.1, "Drywall", 0.15, True, 0.28, 0.85),
+                make_wall(7.9, 5.1, 7.9, 8.6, "Drywall", 0.15, True, 0.55, 0.80),
+                make_wall(0.4, 3.0, 4.2, 3.0, "Drywall", 0.15, True, 0.65, 0.75),
+            ],
+            "routers": [(6.2, 4.0), (9.8, 7.0), (2.0, 1.2)],
+        },
+        "Family home": {
+            "width": 20.0,
+            "height": 15.0,
+            "description": "A medium-sized home with a central corridor and several separated rooms.",
+            "walls": [
+                make_wall(7.5, 0.5, 7.5, 14.5, "Drywall", 0.15, True, 0.48, 1.00),
+                make_wall(12.7, 5.0, 12.7, 14.5, "Drywall", 0.15, True, 0.24, 0.90),
+                make_wall(0.5, 5.0, 7.5, 5.0, "Drywall", 0.15, True, 0.68, 0.90),
+                make_wall(12.7, 5.0, 19.5, 5.0, "Wood", 0.10, True, 0.45, 0.90),
+                make_wall(0.5, 10.0, 7.5, 10.0, "Drywall", 0.15, True, 0.55, 0.90),
+                make_wall(7.5, 10.0, 12.7, 10.0, "Drywall", 0.15, True, 0.50, 0.85),
+                make_wall(16.0, 5.0, 16.0, 10.0, "Drywall", 0.15, True, 0.50, 0.85),
+                make_wall(3.8, 0.5, 3.8, 5.0, "Brick", 0.20, True, 0.58, 0.85),
+            ],
+            "routers": [(10.0, 7.5), (4.8, 12.4), (17.8, 2.2)],
+        },
+        "Open-plan home": {
+            "width": 24.0,
+            "height": 16.0,
+            "description": "A larger open-plan living area with a bedroom wing and a few more substantial partitions.",
+            "walls": [
+                make_wall(15.5, 0.5, 15.5, 15.5, "Drywall", 0.15, True, 0.76, 1.00),
+                make_wall(15.5, 5.5, 23.5, 5.5, "Drywall", 0.15, True, 0.55, 0.90),
+                make_wall(15.5, 10.5, 23.5, 10.5, "Drywall", 0.15, True, 0.55, 0.90),
+                make_wall(20.0, 5.5, 20.0, 15.5, "Drywall", 0.15, True, 0.55, 0.85),
+                make_wall(8.5, 8.0, 8.5, 15.5, "Wood", 0.10, True, 0.55, 0.90),
+                make_wall(0.5, 8.0, 8.5, 8.0, "Drywall", 0.15, True, 0.68, 0.90),
+                make_wall(11.5, 0.5, 11.5, 5.5, "Brick", 0.20, True, 0.55, 0.85),
+            ],
+            "routers": [(7.0, 4.5), (18.0, 8.0), (5.0, 12.0)],
+        },
+    }
+
+
+DEMO_HOUSES = build_demo_houses()
+
+
 def normalize_wall(wall):
     if isinstance(wall, dict):
         material = wall.get("material", DEFAULT_MATERIAL)
@@ -567,15 +619,62 @@ if "validation_result" not in st.session_state:
     st.session_state.validation_result = None
 if "frequency_result" not in st.session_state:
     st.session_state.frequency_result = None
+if "room_width_setting" not in st.session_state:
+    st.session_state.room_width_setting = 20.0
+if "room_height_setting" not in st.session_state:
+    st.session_state.room_height_setting = 15.0
 
 # ============================================================
 # SIDEBAR CONFIGURATION
 # ============================================================
 with st.sidebar:
     st.header("Configuration")
+
+    with st.expander("Demo houses", expanded=True):
+        st.caption("Load an example home to explore the simulator. Every wall and router remains editable.")
+        selected_demo_house = st.selectbox(
+            "Choose a sample floor plan",
+            options=["Keep current layout"] + list(DEMO_HOUSES.keys()),
+            key="demo_house_choice",
+        )
+        if selected_demo_house != "Keep current layout":
+            st.caption(DEMO_HOUSES[selected_demo_house]["description"])
+        if st.button(
+            "Load demo house",
+            type="primary",
+            use_container_width=True,
+            disabled=selected_demo_house == "Keep current layout",
+            key="load_demo_house",
+        ):
+            demo = DEMO_HOUSES[selected_demo_house]
+            st.session_state.room_width_setting = float(demo["width"])
+            st.session_state.room_height_setting = float(demo["height"])
+            st.session_state.wall_segments = [normalize_wall(wall) for wall in demo["walls"]]
+            st.session_state.router_positions = [tuple(point) for point in demo["routers"]]
+            st.session_state.channel_assignments = [1, 6, 11]
+            st.session_state.selected_wall_index = None
+            st.session_state.canvas_version += 1
+            st.session_state.optimization_result = None
+            st.session_state.validation_result = None
+            st.session_state.frequency_result = None
+            for result_key in (
+                "best_channel_result", "wall_sensitivity_result", "thickness_model_result",
+                "pathloss_sensitivity_result", "building_size_benchmark",
+            ):
+                st.session_state.pop(result_key, None)
+            st.rerun()
+
     with st.expander("Building dimensions", expanded=True):
-        room_width = st.slider("Building width (meters)", 5.0, 50.0, 20.0, 1.0)
-        room_height = st.slider("Building height (meters)", 5.0, 40.0, 15.0, 1.0)
+        room_width = st.slider(
+            "Building width (meters)", 5.0, 50.0,
+            value=float(st.session_state.room_width_setting), step=1.0,
+            key="room_width_setting",
+        )
+        room_height = st.slider(
+            "Building height (meters)", 5.0, 40.0,
+            value=float(st.session_state.room_height_setting), step=1.0,
+            key="room_height_setting",
+        )
 
     with st.expander("Wi-Fi settings", expanded=True):
         frequency = st.selectbox("Frequency band", [2400, 5000],
