@@ -1255,7 +1255,9 @@ with tab_validation:
         st.dataframe(comparison_rows, use_container_width=True, hide_index=True)
         fig_val, ax_val = plt.subplots(figsize=(8, 4))
         box_data = [validation["comparisons"][n]["coverage"] for n in (1, 2, 3)]
-        ax_val.boxplot(box_data, labels=["1 router", "2 routers", "3 routers"], showmeans=True)
+        ax_val.boxplot(box_data, showmeans=True)
+        ax_val.set_xticks([1, 2, 3])
+        ax_val.set_xticklabels(["1 router", "2 routers", "3 routers"])
         ax_val.set_ylabel("Coverage (%)")
         ax_val.set_title("Coverage variation across shadowing trials")
         ax_val.grid(axis="y", alpha=0.25)
