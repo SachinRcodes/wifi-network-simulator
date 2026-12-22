@@ -3,4 +3,5 @@ numpy
 scipy
 matplotlib
 pandas
-streamlit-drawable-canvasas
+Pillow
+streamlit-drawable-canvas
