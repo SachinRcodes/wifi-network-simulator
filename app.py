@@ -226,7 +226,7 @@ canvas_result = st_canvas(
     width=canvas_width,
     drawing_mode="freedraw",
     initial_drawing=initial_drawing,
-    key=key=f"router_canvas_{room_width}_{room_height}"
+    key=f"router_canvas_{room_width}_{room_height}"
 )
 
 # ==========================================
