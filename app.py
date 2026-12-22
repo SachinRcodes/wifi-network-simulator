@@ -582,8 +582,13 @@ for wall in st.session_state.wall_segments:
         "y2": py2 - center_y,
         "originX": "center",
         "originY": "center",
-        "stroke": "#222222",
-        "strokeWidth": 4,
+        # The matplotlib background already draws the wall with its
+        # material color, thickness, and door gap. Keep this Fabric line
+        # invisible so it remains an editing handle without covering them.
+        "stroke": MATERIALS[wall["material"]]["color"],
+        "strokeWidth": max(6, int(wall["thickness"] * 30)),
+        "opacity": 0,
+        "perPixelTargetFind": False,
         "selectable": True,
         "evented": True,
     })
