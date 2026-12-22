@@ -3,6 +3,7 @@ import streamlit as st
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
+from matplotlib.ticker import MaxNLocator
 from streamlit_drawable_canvas import st_canvas
 from PIL import Image
 from io import BytesIO
@@ -76,6 +77,58 @@ canvas_height = int(room_height * scale)
 marker_size = 28
 margin = marker_size / 2 + 2
 
+# Plot margins, in fractions of the canvas.
+# These create room for the coordinate axes.
+plot_left = 0.11
+plot_right = 0.93
+plot_bottom = 0.12
+plot_top = 0.88
+
+plot_pixel_left = plot_left * canvas_width
+plot_pixel_right = plot_right * canvas_width
+plot_pixel_top = (1 - plot_top) * canvas_height
+plot_pixel_bottom = (1 - plot_bottom) * canvas_height
+
+plot_pixel_width = plot_pixel_right - plot_pixel_left
+plot_pixel_height = plot_pixel_bottom - plot_pixel_top
+
+# ==========================================
+# FLOOR PLAN WALL LAYOUT
+# ==========================================
+
+# Coordinates are fractions of building width/height.
+# Each wall is a separate segment, leaving gaps for doors.
+
+walls = [
+    # Upper horizontal walls
+    (0.00, 0.65, 0.32, 0.65),
+    (0.43, 0.65, 0.70, 0.65),
+    (0.81, 0.65, 1.00, 0.65),
+
+    # Lower horizontal walls
+    (0.00, 0.35, 0.19, 0.35),
+    (0.31, 0.35, 0.55, 0.35),
+    (0.67, 0.35, 1.00, 0.35),
+
+    # Vertical walls
+    (0.32, 0.65, 0.32, 1.00),
+    (0.70, 0.65, 0.70, 1.00),
+    (0.19, 0.00, 0.19, 0.35),
+    (0.55, 0.00, 0.55, 0.35),
+    (0.70, 0.00, 0.70, 0.35),
+]
+
+# Convert normalized wall coordinates to meters.
+wall_segments = [
+    (
+        x1 * room_width,
+        y1 * room_height,
+        x2 * room_width,
+        y2 * room_height
+    )
+    for x1, y1, x2, y2 in walls
+]
+
 # ==========================================
 # SESSION STATE
 # ==========================================
@@ -119,10 +172,16 @@ for i, (rx, ry) in enumerate(positions):
 
     st.sidebar.subheader(f"Router {i + 1}")
 
-    x_key = f"manual_x_{i}_{room_width}_{room_height}_{st.session_state.canvas_version}"
-    y_key = f"manual_y_{i}_{room_width}_{room_height}_{st.session_state.canvas_version}"
+    x_key = (
+        f"manual_x_{i}_{room_width}_"
+        f"{room_height}_{st.session_state.canvas_version}"
+    )
 
-    # Initialize controls from the current router positions
+    y_key = (
+        f"manual_y_{i}_{room_width}_"
+        f"{room_height}_{st.session_state.canvas_version}"
+    )
+
     if x_key not in st.session_state:
         st.session_state[x_key] = rx
 
@@ -151,7 +210,6 @@ for i, (rx, ry) in enumerate(positions):
 
     manual_positions.append((new_x, new_y))
 
-# Apply manual changes
 if any(
     np.linalg.norm(np.array(new) - np.array(old)) > 0.001
     for new, old in zip(manual_positions, positions)
@@ -201,7 +259,7 @@ coverage = np.mean(
 ) * 100
 
 # ==========================================
-# GENERATE HEATMAP IMAGE
+# GENERATE FLOOR PLAN AND HEATMAP
 # ==========================================
 
 fig, ax = plt.subplots(
@@ -213,10 +271,10 @@ fig, ax = plt.subplots(
 )
 
 fig.subplots_adjust(
-    left=0,
-    right=1,
-    top=1,
-    bottom=0
+    left=plot_left,
+    right=plot_right,
+    bottom=plot_bottom,
+    top=plot_top
 )
 
 ax.imshow(
@@ -226,33 +284,86 @@ ax.imshow(
     cmap="RdYlGn",
     vmin=-90,
     vmax=-30,
-    aspect="auto"
+    aspect="auto",
+    zorder=1
 )
 
+# Coverage threshold contour
 ax.contour(
     X,
     Y,
     combined_signal,
     levels=[threshold],
     colors="black",
-    linewidths=1.5
+    linewidths=1.2,
+    zorder=3
 )
 
+# Interior walls
+for x1, y1, x2, y2 in wall_segments:
+    ax.plot(
+        [x1, x2],
+        [y1, y2],
+        color="#202020",
+        linewidth=4,
+        solid_capstyle="butt",
+        zorder=5
+    )
+
+# Exterior boundary
 ax.add_patch(
     Rectangle(
-        (0.05, 0.05),
-        room_width - 0.1,
-        room_height - 0.1,
+        (0, 0),
+        room_width,
+        room_height,
         linewidth=2.5,
         edgecolor="black",
         facecolor="none",
-        zorder=10
+        zorder=6
     )
 )
 
+# ==========================================
+# COORDINATE AXES
+# ==========================================
+
 ax.set_xlim(0, room_width)
 ax.set_ylim(0, room_height)
-ax.axis("off")
+
+# Show coordinate values on all four sides.
+ax.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
+ax.yaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
+
+ax.tick_params(
+    axis="both",
+    which="major",
+    labelsize=8,
+    direction="out",
+    length=4,
+    width=1,
+    colors="black",
+    top=True,
+    bottom=True,
+    left=True,
+    right=True,
+    labeltop=True,
+    labelbottom=True,
+    labelleft=True,
+    labelright=True,
+    pad=3
+)
+
+ax.set_xlabel("X position (meters)", fontsize=9, labelpad=5)
+ax.set_ylabel("Y position (meters)", fontsize=9, labelpad=5)
+
+ax.xaxis.set_label_position("bottom")
+ax.yaxis.set_label_position("left")
+
+ax.set_facecolor("white")
+
+# ==========================================
+# SAVE BACKGROUND IMAGE
+# ==========================================
 
 buffer = BytesIO()
 
@@ -277,22 +388,26 @@ router_objects = []
 
 for rx, ry in positions:
 
-    center_x = rx / room_width * canvas_width
+    center_x = (
+        plot_pixel_left
+        + (rx / room_width) * plot_pixel_width
+    )
 
     center_y = (
-        room_height - ry
-    ) / room_height * canvas_height
+        plot_pixel_bottom
+        - (ry / room_height) * plot_pixel_height
+    )
 
     center_x = np.clip(
         center_x,
-        margin,
-        canvas_width - margin
+        plot_pixel_left + margin,
+        plot_pixel_right - margin
     )
 
     center_y = np.clip(
         center_y,
-        margin,
-        canvas_height - margin
+        plot_pixel_top + margin,
+        plot_pixel_bottom - margin
     )
 
     router_objects.append({
@@ -370,23 +485,29 @@ if canvas_result.json_data is not None:
             + obj["height"] * obj.get("scaleY", 1) / 2
         )
 
-        # Keep the entire router inside the building
+        # Keep router inside the actual building area.
         center_x = np.clip(
             center_x,
-            margin,
-            canvas_width - margin
+            plot_pixel_left + margin,
+            plot_pixel_right - margin
         )
 
         center_y = np.clip(
             center_y,
-            margin,
-            canvas_height - margin
+            plot_pixel_top + margin,
+            plot_pixel_bottom - margin
         )
 
-        rx = center_x / canvas_width * room_width
+        rx = (
+            (center_x - plot_pixel_left)
+            / plot_pixel_width
+            * room_width
+        )
 
-        ry = room_height - (
-            center_y / canvas_height * room_height
+        ry = (
+            (plot_pixel_bottom - center_y)
+            / plot_pixel_height
+            * room_height
         )
 
         updated_positions.append((float(rx), float(ry)))
@@ -403,10 +524,7 @@ if canvas_result.json_data is not None:
         if changed:
 
             st.session_state.router_positions = updated_positions
-
-            # Rebuild the canvas with the new heatmap
             st.session_state.canvas_version += 1
-
             st.rerun()
 
 # ==========================================
@@ -431,6 +549,7 @@ for i, (rx, ry) in enumerate(positions):
 
 st.caption(
     "Current model: simplified indoor path-loss model. "
-    "Walls, materials, shadowing, and interference "
+    "Interior walls are currently visual only. "
+    "Material attenuation, shadowing, and interference "
     "will be integrated in later development stages."
 )
