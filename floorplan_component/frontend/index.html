@@ -1,3 +1,4 @@
+
 <!doctype html>
 <html>
 <head>
@@ -134,7 +135,6 @@
     const material = args.materials[wall.material] || args.materials.Drywall;
     const thickness = Math.max(2, Math.min(9, Number(wall.thickness || 0.15) * 22));
     const dx = b.x-a.x, dy = b.y-a.y;
-    const lengthPx = Math.hypot(dx, dy);
     const lengthM = Math.hypot(wall.x2-wall.x1, wall.y2-wall.y1);
 
     if (index === selectedWall) {
@@ -316,7 +316,12 @@
         walls.push({x1:finished.start.x,y1:finished.start.y,x2:end.x,y2:end.y,
           material:"Drywall",thickness:0.15,door_enabled:false,door_center:0.5,door_width:0.9});
         selectedWall=walls.length-1;
-        mode="select"; updateButtons(); draw(); send("change"); return;
+
+        // Keep drawing mode active so multiple walls can be created consecutively.
+        updateButtons();
+        draw();
+        send("change");
+        return;
       }
       draw(); return;
     }
@@ -332,7 +337,7 @@
     drawButton.classList.toggle("active", mode === "draw");
     deleteButton.disabled = selectedWall === null || selectedWall < 0 || selectedWall >= walls.length;
     hint.textContent = mode === "draw"
-      ? "Drag from one point to another to add a wall. New walls start as drywall."
+      ? "Drag from one point to another to add a wall. Drawing mode stays active until you select Select / Move."
       : "Click a wall to edit it. Drag a wall or router to move it.";
   }
 
