@@ -1,32 +1,52 @@
-import streamlit as st
-import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
-from streamlit_drawable_canvas import st_canvas
-from PIL import Image
+import base64
 from io import BytesIO
 
-# ============================================================
-# PAGE CONFIGURATION
-# ============================================================
+import matplotlib.pyplot as plt
+import numpy as np
+import streamlit as st
+from matplotlib.patches import Rectangle
 
+from floorplan_component import floorplan_editor
+
+# ============================================================
+# PAGE CONFIGURATION AND VISUAL POLISH
+# ============================================================
 st.set_page_config(
-    page_title="Wi-Fi Network Planning Simulator",
+    page_title="Wi-Fi Network Planner",
     page_icon="📶",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-st.title("Wi-Fi Network Planning and Optimization Simulator")
-st.write(
-    "An interactive tool for exploring Wi-Fi coverage, floor plans, "
-    "wall construction, doors, and router placement."
+st.markdown(
+    """
+    <style>
+      .block-container { max-width: 1600px; padding-top: 1.6rem; padding-bottom: 2.5rem; }
+      [data-testid="stSidebar"] { border-right: 1px solid rgba(120,135,155,.18); }
+      [data-testid="stMetric"] {
+        background: rgba(125,145,170,.07); border: 1px solid rgba(125,145,170,.18);
+        padding: 14px 16px; border-radius: 12px;
+      }
+      [data-testid="stMetricLabel"] { font-weight: 600; }
+      .app-subtitle { color: #64748b; font-size: .98rem; margin-top: -.5rem; margin-bottom: 1rem; }
+      .section-note { color: #64748b; font-size: .88rem; }
+      div[data-testid="stExpander"] { border-radius: 10px; }
+      div.stButton > button { border-radius: 9px; font-weight: 600; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+st.title("📶 Wi-Fi Network Planning Simulator")
+st.markdown(
+    '<div class="app-subtitle">Design a floor plan, configure wall construction, place routers, and explore estimated Wi-Fi coverage.</div>',
+    unsafe_allow_html=True,
 )
 
 # ============================================================
 # MODEL ASSUMPTIONS
-# These are simplified illustrative values, not measurements.
+# Simplified illustrative values, not measured material data.
 # ============================================================
-
 MATERIALS = {
     "Drywall": {
         "loss_db_per_reference_thickness": 3.0,
@@ -54,13 +74,13 @@ MATERIALS = {
         "color": "#555B66",
     },
 }
-
 DEFAULT_MATERIAL = "Drywall"
 
 
-def make_wall(x1, y1, x2, y2, material=DEFAULT_MATERIAL,
-              thickness=None, door_enabled=False,
-              door_center=0.5, door_width=0.9):
+def make_wall(
+    x1, y1, x2, y2, material=DEFAULT_MATERIAL, thickness=None,
+    door_enabled=False, door_center=0.5, door_width=0.9,
+):
     """Create a normalized wall record."""
     if material not in MATERIALS:
         material = DEFAULT_MATERIAL
@@ -80,7 +100,7 @@ def make_wall(x1, y1, x2, y2, material=DEFAULT_MATERIAL,
 
 
 def normalize_wall(wall):
-    """Support both the current dictionary format and older 4-value tuples."""
+    """Support current dictionary walls and older four-value tuples."""
     if isinstance(wall, dict):
         material = wall.get("material", DEFAULT_MATERIAL)
         if material not in MATERIALS:
@@ -88,285 +108,245 @@ def normalize_wall(wall):
         return make_wall(
             wall.get("x1", 0), wall.get("y1", 0),
             wall.get("x2", 0), wall.get("y2", 0),
-            material,
-            wall.get("thickness"),
-            wall.get("door_enabled", False),
-            wall.get("door_center", 0.5),
-            wall.get("door_width", 0.9),
+            material=material,
+            thickness=wall.get("thickness"),
+            door_enabled=wall.get("door_enabled", False),
+            door_center=wall.get("door_center", 0.5),
+            door_width=wall.get("door_width", 0.9),
         )
     values = list(wall)
     return make_wall(*values[:4])
 
 
-# ============================================================
-# SIDEBAR SETTINGS
-# ============================================================
+def walls_equal(first, second, tolerance=1e-5):
+    if len(first) != len(second):
+        return False
+    numeric_fields = ("x1", "y1", "x2", "y2", "thickness", "door_center", "door_width")
+    for a, b in zip(first, second):
+        if any(abs(float(a[k]) - float(b[k])) > tolerance for k in numeric_fields):
+            return False
+        if a["material"] != b["material"] or a["door_enabled"] != b["door_enabled"]:
+            return False
+    return True
 
-st.sidebar.header("Building Settings")
 
-room_width = st.sidebar.slider(
-    "Building width (meters)", 5.0, 50.0, 20.0, 1.0
-)
-room_height = st.sidebar.slider(
-    "Building height (meters)", 5.0, 40.0, 15.0, 1.0
-)
+def sync_wall_selection():
+    """Keep the sidebar selector and canvas selection in sync."""
+    st.session_state.selected_wall_index = st.session_state.wall_selector
 
-st.sidebar.header("Wi-Fi Settings")
-
-frequency = st.sidebar.selectbox(
-    "Frequency",
-    [2400, 5000],
-    format_func=lambda value: f"{value / 1000:.1f} GHz"
-)
-transmit_power = st.sidebar.slider("Transmit power (dBm)", 5, 30, 20)
-path_loss_exponent = st.sidebar.slider("Path-loss exponent", 2.0, 4.0, 3.5, 0.1)
-threshold = st.sidebar.slider("Coverage threshold (dBm)", -90, -40, -70)
-router_count = st.sidebar.slider("Number of routers", 1, 3, 2)
 
 # ============================================================
-# SESSION STATE
+# SIDEBAR: BUILDING AND RADIO SETTINGS
 # ============================================================
+with st.sidebar:
+    st.header("Configuration")
+    with st.expander("Building dimensions", expanded=True):
+        room_width = st.slider("Building width (meters)", 5.0, 50.0, 20.0, 1.0)
+        room_height = st.slider("Building height (meters)", 5.0, 40.0, 15.0, 1.0)
 
+    with st.expander("Wi-Fi settings", expanded=True):
+        frequency = st.selectbox(
+            "Frequency band", [2400, 5000],
+            format_func=lambda value: f"{value / 1000:.1f} GHz",
+        )
+        transmit_power = st.slider("Transmit power (dBm)", 5, 30, 20)
+        path_loss_exponent = st.slider("Path-loss exponent", 2.0, 4.0, 3.5, 0.1)
+        threshold = st.slider("Coverage threshold (dBm)", -90, -40, -70)
+        router_count = st.slider("Number of routers", 1, 3, 2)
+
+# ============================================================
+# SESSION STATE AND GEOMETRY VALIDATION
+# ============================================================
 if "router_positions" not in st.session_state:
     st.session_state.router_positions = [
         (room_width / 3, room_height / 2),
         (2 * room_width / 3, room_height / 2),
         (room_width / 2, room_height / 2),
     ]
-
 if "wall_segments" not in st.session_state:
     st.session_state.wall_segments = []
-
-# Upgrade older tuple-based walls while preserving their positions.
-st.session_state.wall_segments = [
-    normalize_wall(w) for w in st.session_state.wall_segments
-]
-
 if "canvas_version" not in st.session_state:
     st.session_state.canvas_version = 0
+if "selected_wall_index" not in st.session_state:
+    st.session_state.selected_wall_index = None
+if "last_editor_event_seq" not in st.session_state:
+    st.session_state.last_editor_event_seq = -1
+
+st.session_state.wall_segments = [normalize_wall(w) for w in st.session_state.wall_segments]
 
 positions = list(st.session_state.router_positions)
 while len(positions) < router_count:
     positions.append((room_width / 2, room_height / 2))
 positions = positions[:router_count]
 positions = [
-    (
-        float(np.clip(x, 0, room_width)),
-        float(np.clip(y, 0, room_height)),
-    )
+    (float(np.clip(x, 0, room_width)), float(np.clip(y, 0, room_height)))
     for x, y in positions
 ]
 st.session_state.router_positions = positions
 
-# Clamp saved wall endpoints after a building resize.
 clamped_walls = []
-for wall in st.session_state.wall_segments:
-    w = normalize_wall(wall)
-    w["x1"] = float(np.clip(w["x1"], 0, room_width))
-    w["y1"] = float(np.clip(w["y1"], 0, room_height))
-    w["x2"] = float(np.clip(w["x2"], 0, room_width))
-    w["y2"] = float(np.clip(w["y2"], 0, room_height))
-    clamped_walls.append(w)
+for existing_wall in st.session_state.wall_segments:
+    wall = normalize_wall(existing_wall)
+    wall["x1"] = float(np.clip(wall["x1"], 0, room_width))
+    wall["y1"] = float(np.clip(wall["y1"], 0, room_height))
+    wall["x2"] = float(np.clip(wall["x2"], 0, room_width))
+    wall["y2"] = float(np.clip(wall["y2"], 0, room_height))
+    clamped_walls.append(wall)
 st.session_state.wall_segments = clamped_walls
 
-# ============================================================
-# CANVAS DIMENSIONS AND COORDINATE TRANSFORM
-# ============================================================
-
-max_width = 800
-max_height = 600
-scale = min(max_width / room_width, max_height / room_height)
-canvas_width = int(room_width * scale)
-canvas_height = int(room_height * scale)
-
-marker_size = 28
-marker_radius = marker_size / 2
-
-plot_left = 0.11
-plot_right = 0.93
-plot_bottom = 0.12
-plot_top = 0.88
-
-plot_pixel_left = plot_left * canvas_width
-plot_pixel_right = plot_right * canvas_width
-plot_pixel_top = (1 - plot_top) * canvas_height
-plot_pixel_bottom = (1 - plot_bottom) * canvas_height
-
-plot_pixel_width = plot_pixel_right - plot_pixel_left
-plot_pixel_height = plot_pixel_bottom - plot_pixel_top
-pixels_per_meter_x = plot_pixel_width / room_width
-pixels_per_meter_y = plot_pixel_height / room_height
-
-# ============================================================
-# MANUAL ROUTER CONTROLS
-# ============================================================
-
-st.sidebar.header("Manual Router Positions")
-manual_positions = []
-
-for i in range(router_count):
-    current_x, current_y = st.session_state.router_positions[i]
-    st.sidebar.subheader(f"Router {i + 1}")
-    col1, col2 = st.sidebar.columns(2)
-
-    with col1:
-        new_x = st.number_input(
-            "X position (m)",
-            min_value=0.0,
-            max_value=float(room_width),
-            value=float(current_x),
-            step=0.1,
-            key=f"x_{i}_{room_width}_{room_height}_{st.session_state.canvas_version}",
-        )
-    with col2:
-        new_y = st.number_input(
-            "Y position (m)",
-            min_value=0.0,
-            max_value=float(room_height),
-            value=float(current_y),
-            step=0.1,
-            key=f"y_{i}_{room_width}_{room_height}_{st.session_state.canvas_version}",
-        )
-    manual_positions.append((new_x, new_y))
-
-if manual_positions != st.session_state.router_positions:
-    st.session_state.router_positions = manual_positions
-    st.session_state.canvas_version += 1
-    st.rerun()
-
-# ============================================================
-# FLOOR PLAN EDITOR AND WALL PROPERTIES
-# ============================================================
-
-st.sidebar.divider()
-st.sidebar.header("Floor Plan Editor")
-st.sidebar.write(
-    "Choose the line tool on the canvas and drag between two points "
-    "to draw a wall. Use the canvas editing toggle to move walls or routers."
-)
-st.sidebar.caption(
-    "New walls start as drywall. Select a wall below to change its material, "
-    "thickness, or door opening."
-)
-
-if st.session_state.wall_segments:
-    wall_labels = [
-        f"Wall {i + 1} ({w['x1']:.1f}, {w['y1']:.1f}) to "
-        f"({w['x2']:.1f}, {w['y2']:.1f})"
-        for i, w in enumerate(st.session_state.wall_segments)
-    ]
-
-    selected_wall = st.sidebar.selectbox(
-        "Select wall",
-        range(len(wall_labels)),
-        format_func=lambda i: wall_labels[i],
-        key=f"selected_wall_{st.session_state.canvas_version}",
+if not st.session_state.wall_segments:
+    st.session_state.selected_wall_index = None
+elif st.session_state.selected_wall_index is not None:
+    st.session_state.selected_wall_index = int(
+        np.clip(st.session_state.selected_wall_index, 0, len(st.session_state.wall_segments) - 1)
     )
 
-    wall = st.session_state.wall_segments[selected_wall]
-    old_material = wall["material"]
+# ============================================================
+# SIDEBAR: MANUAL ROUTER POSITIONS
+# ============================================================
+with st.sidebar:
+    st.divider()
+    st.subheader("Router coordinates")
+    st.caption("You can drag routers on the floor plan or enter exact coordinates here.")
+    manual_positions = []
+    for i in range(router_count):
+        current_x, current_y = st.session_state.router_positions[i]
+        with st.expander(f"Router {i + 1}", expanded=(i == 0)):
+            coordinate_col1, coordinate_col2 = st.columns(2)
+            with coordinate_col1:
+                new_x = st.number_input(
+                    "X (m)", min_value=0.0, max_value=float(room_width),
+                    value=float(current_x), step=0.1,
+                    key=f"router_x_{i}_{room_width}_{room_height}_{st.session_state.canvas_version}",
+                )
+            with coordinate_col2:
+                new_y = st.number_input(
+                    "Y (m)", min_value=0.0, max_value=float(room_height),
+                    value=float(current_y), step=0.1,
+                    key=f"router_y_{i}_{room_width}_{room_height}_{st.session_state.canvas_version}",
+                )
+        manual_positions.append((new_x, new_y))
 
-    new_material = st.sidebar.selectbox(
-        "Wall material",
-        list(MATERIALS.keys()),
-        index=list(MATERIALS.keys()).index(old_material),
-        key=f"material_{selected_wall}_{st.session_state.canvas_version}",
-    )
-
-    default_thickness = MATERIALS[new_material]["reference_thickness_m"]
-    current_thickness = wall["thickness"]
-    if new_material != old_material:
-        current_thickness = default_thickness
-
-    new_thickness = st.sidebar.number_input(
-        "Wall thickness (meters)",
-        min_value=0.01,
-        max_value=1.00,
-        value=float(np.clip(current_thickness, 0.01, 1.00)),
-        step=0.01,
-        key=f"thickness_{selected_wall}_{st.session_state.canvas_version}",
-        help="Thickness scales the simplified material attenuation model.",
-    )
-
-    st.sidebar.markdown("**Door / opening**")
-    door_enabled = st.sidebar.checkbox(
-        "Add an opening to this wall",
-        value=wall["door_enabled"],
-        key=f"door_enabled_{selected_wall}_{st.session_state.canvas_version}",
-    )
-
-    door_center = wall["door_center"]
-    door_width = wall["door_width"]
-    if door_enabled:
-        door_center = st.sidebar.slider(
-            "Opening center along wall",
-            min_value=0.0,
-            max_value=1.0,
-            value=float(np.clip(door_center, 0.0, 1.0)),
-            step=0.01,
-            key=f"door_center_{selected_wall}_{st.session_state.canvas_version}",
-            help="0 is the wall's first endpoint; 1 is its second endpoint.",
-        )
-        max_door_width = max(
-            0.1,
-            float(np.hypot(
-                wall["x2"] - wall["x1"],
-                wall["y2"] - wall["y1"],
-            )),
-        )
-        door_width = st.sidebar.slider(
-            "Opening width (meters)",
-            min_value=0.1,
-            max_value=max_door_width,
-            value=float(np.clip(wall["door_width"], 0.1, max_door_width)),
-            step=0.1,
-            key=f"door_width_{selected_wall}_{st.session_state.canvas_version}",
-        )
-
-    if (
-        new_material != old_material
-        or abs(new_thickness - wall["thickness"]) > 1e-9
-        or door_enabled != wall["door_enabled"]
-        or abs(door_center - wall["door_center"]) > 1e-9
-        or abs(door_width - wall["door_width"]) > 1e-9
-    ):
-        wall["material"] = new_material
-        wall["thickness"] = float(new_thickness)
-        wall["door_enabled"] = bool(door_enabled)
-        wall["door_center"] = float(door_center)
-        wall["door_width"] = float(door_width)
-        st.session_state.wall_segments[selected_wall] = wall
+    if manual_positions != st.session_state.router_positions:
+        st.session_state.router_positions = manual_positions
         st.session_state.canvas_version += 1
         st.rerun()
 
-    if st.sidebar.button("Delete selected wall"):
-        st.session_state.wall_segments.pop(selected_wall)
-        st.session_state.canvas_version += 1
-        st.rerun()
+# ============================================================
+# SIDEBAR: WALL SELECTION AND PROPERTIES
+# ============================================================
+with st.sidebar:
+    st.divider()
+    st.subheader("Selected wall")
+    st.caption("Click a wall in the floor plan to select it. You can also use this list.")
 
-    if st.sidebar.button("Clear all walls"):
-        st.session_state.wall_segments = []
-        st.session_state.canvas_version += 1
-        st.rerun()
+    if st.session_state.wall_segments:
+        wall_labels = [
+            f"Wall {i + 1} · {w['material']} · {np.hypot(w['x2']-w['x1'], w['y2']-w['y1']):.1f} m"
+            for i, w in enumerate(st.session_state.wall_segments)
+        ]
+        current_selected = st.session_state.selected_wall_index
+        if st.session_state.get("wall_selector") != current_selected:
+            st.session_state.wall_selector = current_selected
 
-else:
-    st.sidebar.caption("No interior walls have been drawn yet.")
+        selector_options = [None] + list(range(len(wall_labels)))
+        selected_wall = st.selectbox(
+            "Wall", options=selector_options,
+            format_func=lambda index: "Choose a wall…" if index is None else wall_labels[index],
+            key="wall_selector",
+            on_change=sync_wall_selection,
+        )
+        st.session_state.selected_wall_index = selected_wall
 
-st.sidebar.markdown("**Material display**")
-for material, info in MATERIALS.items():
-    st.sidebar.markdown(
-        f"<span style='color:{info['color']};font-size:20px'>━━</span> "
-        f"{material} ({info['loss_db_per_reference_thickness']:.0f} dB at "
-        f"{info['reference_thickness_m']:.2f} m)",
-        unsafe_allow_html=True,
-    )
+        if selected_wall is not None:
+            wall = st.session_state.wall_segments[selected_wall]
+            old_material = wall["material"]
+            new_material = st.selectbox(
+                "Material", list(MATERIALS.keys()),
+                index=list(MATERIALS.keys()).index(old_material),
+                key=f"wall_material_{selected_wall}_{st.session_state.canvas_version}",
+            )
+
+            thickness_default = wall["thickness"]
+            if new_material != old_material:
+                thickness_default = MATERIALS[new_material]["reference_thickness_m"]
+            new_thickness = st.number_input(
+                "Thickness (meters)", min_value=0.01, max_value=1.00,
+                value=float(np.clip(thickness_default, 0.01, 1.00)), step=0.01,
+                key=f"wall_thickness_{selected_wall}_{new_material}_{st.session_state.canvas_version}",
+                help="Thickness scales the simplified material attenuation assumption.",
+            )
+
+            st.markdown("**Door / opening**")
+            door_enabled = st.checkbox(
+                "Add an opening to this wall", value=wall["door_enabled"],
+                key=f"wall_door_enabled_{selected_wall}_{st.session_state.canvas_version}",
+            )
+            door_center = wall["door_center"]
+            door_width = wall["door_width"]
+            if door_enabled:
+                door_center = st.slider(
+                    "Opening center along wall", 0.0, 1.0,
+                    float(np.clip(door_center, 0.0, 1.0)), 0.01,
+                    key=f"wall_door_center_{selected_wall}_{st.session_state.canvas_version}",
+                    help="0 is the first endpoint; 1 is the second endpoint.",
+                )
+                wall_length = float(np.hypot(wall["x2"]-wall["x1"], wall["y2"]-wall["y1"]))
+                max_door_width = max(0.2, wall_length)
+                door_width = st.slider(
+                    "Opening width (meters)", 0.1, max_door_width,
+                    float(np.clip(door_width, 0.1, max_door_width)), 0.1,
+                    key=f"wall_door_width_{selected_wall}_{st.session_state.canvas_version}",
+                )
+
+            if (
+                new_material != old_material
+                or abs(new_thickness - wall["thickness"]) > 1e-9
+                or door_enabled != wall["door_enabled"]
+                or abs(door_center - wall["door_center"]) > 1e-9
+                or abs(door_width - wall["door_width"]) > 1e-9
+            ):
+                st.session_state.wall_segments[selected_wall] = make_wall(
+                    wall["x1"], wall["y1"], wall["x2"], wall["y2"],
+                    material=new_material,
+                    thickness=new_thickness,
+                    door_enabled=door_enabled,
+                    door_center=door_center,
+                    door_width=door_width,
+                )
+                st.session_state.canvas_version += 1
+                st.rerun()
+
+            if st.button("Delete selected wall", use_container_width=True):
+                st.session_state.wall_segments.pop(selected_wall)
+                remaining = len(st.session_state.wall_segments)
+                st.session_state.selected_wall_index = min(selected_wall, remaining - 1) if remaining else None
+                st.session_state.canvas_version += 1
+                st.rerun()
+        else:
+            st.info("No wall selected. Click a wall in the floor plan or choose one above.")
+
+        if st.button("Clear all walls", use_container_width=True):
+            st.session_state.wall_segments = []
+            st.session_state.selected_wall_index = None
+            st.session_state.canvas_version += 1
+            st.rerun()
+    else:
+        st.info("No interior walls yet. Choose **Draw wall** above the floor plan to add one.")
+
+    with st.expander("Material reference", expanded=False):
+        for material, info in MATERIALS.items():
+            st.markdown(
+                f"<span style='color:{info['color']};font-size:20px'>━━</span> "
+                f"**{material}** · {info['loss_db_per_reference_thickness']:.0f} dB at "
+                f"{info['reference_thickness_m']:.2f} m",
+                unsafe_allow_html=True,
+            )
 
 # ============================================================
-# SIGNAL CALCULATION WITH WALL INTERSECTIONS
+# RADIO MODEL: WALL INTERSECTIONS AND SIGNAL STRENGTH
 # ============================================================
-
-grid_x = 200
-grid_y = 150
+grid_x, grid_y = 200, 150
 x = np.linspace(0, room_width, grid_x)
 y = np.linspace(0, room_height, grid_y)
 X, Y = np.meshgrid(x, y)
@@ -375,87 +355,63 @@ reference_loss = 20 * np.log10(frequency) - 27.55
 router_signals = []
 
 for rx, ry in st.session_state.router_positions:
-    distance = np.maximum(np.sqrt((X - rx) ** 2 + (Y - ry) ** 2), 1.0)
-    path_loss = (
-        reference_loss
-        + 10 * path_loss_exponent * np.log10(distance)
-    )
+    distance = np.maximum(np.sqrt((X-rx)**2 + (Y-ry)**2), 1.0)
+    path_loss = reference_loss + 10 * path_loss_exponent * np.log10(distance)
     received_power = transmit_power - path_loss
-
     total_wall_loss = np.zeros_like(X, dtype=float)
 
-    # Test each router-to-grid-point ray against every wall segment.
     for wall in st.session_state.wall_segments:
         x1, y1 = wall["x1"], wall["y1"]
         x2, y2 = wall["x2"], wall["y2"]
-
-        sx = x2 - x1
-        sy = y2 - y1
-        qpx = x1 - rx
-        qpy = y1 - ry
-
-        ray_x = X - rx
-        ray_y = Y - ry
-
-        denominator = ray_x * sy - ray_y * sx
-        safe_denominator = np.where(
-            np.abs(denominator) < 1e-10,
-            np.nan,
-            denominator,
-        )
-
-        t = (qpx * sy - qpy * sx) / safe_denominator
-        u = (qpx * ray_y - qpy * ray_x) / safe_denominator
-
+        sx, sy = x2-x1, y2-y1
+        qpx, qpy = x1-rx, y1-ry
+        ray_x, ray_y = X-rx, Y-ry
+        denominator = ray_x*sy - ray_y*sx
+        safe_denominator = np.where(np.abs(denominator) < 1e-10, np.nan, denominator)
+        t = (qpx*sy - qpy*sx) / safe_denominator
+        u = (qpx*ray_y - qpy*ray_x) / safe_denominator
         intersects = (
-            np.isfinite(t)
-            & np.isfinite(u)
-            & (t > 1e-6)
-            & (t < 1.0)
-            & (u >= 0.0)
-            & (u <= 1.0)
+            np.isfinite(t) & np.isfinite(u)
+            & (t > 1e-6) & (t < 1.0)
+            & (u >= 0.0) & (u <= 1.0)
         )
 
-        # A door is an unattenuated gap along the wall.
         if wall["door_enabled"]:
             wall_length = float(np.hypot(sx, sy))
-            half_opening_fraction = (
-                wall["door_width"] / max(wall_length, 1e-9) / 2
-            )
+            half_opening_fraction = wall["door_width"] / max(wall_length, 1e-9) / 2
             opening_start = wall["door_center"] - half_opening_fraction
             opening_end = wall["door_center"] + half_opening_fraction
-            in_opening = (u >= opening_start) & (u <= opening_end)
-            intersects &= ~in_opening
+            intersects &= ~((u >= opening_start) & (u <= opening_end))
 
         material_info = MATERIALS[wall["material"]]
         wall_loss = (
             material_info["loss_db_per_reference_thickness"]
-            * wall["thickness"]
-            / material_info["reference_thickness_m"]
+            * wall["thickness"] / material_info["reference_thickness_m"]
         )
         total_wall_loss += np.where(intersects, wall_loss, 0.0)
 
     router_signals.append(received_power - total_wall_loss)
 
 combined_signal = np.maximum.reduce(router_signals)
-coverage = np.mean(combined_signal >= threshold) * 100
-uncovered = 100 - coverage
+coverage = float(np.mean(combined_signal >= threshold) * 100)
+uncovered = 100.0 - coverage
 
 # ============================================================
-# CREATE FLOOR PLAN BACKGROUND
+# CREATE FLOOR-PLAN BACKGROUND IMAGE
 # ============================================================
+max_width, max_height = 800, 600
+scale = min(max_width / room_width, max_height / room_height)
+canvas_width = int(room_width * scale)
+canvas_height = int(room_height * scale)
 
-fig = plt.figure(
-    figsize=(canvas_width / 100, canvas_height / 100),
-    dpi=100,
-)
+plot_left, plot_right = 0.11, 0.93
+plot_bottom, plot_top = 0.12, 0.88
+
+fig = plt.figure(figsize=(canvas_width/100, canvas_height/100), dpi=100)
 ax = fig.add_axes([
-    plot_left,
-    plot_bottom,
-    plot_right - plot_left,
-    plot_top - plot_bottom,
+    plot_left, plot_bottom,
+    plot_right-plot_left, plot_top-plot_bottom,
 ])
-
 ax.imshow(
     combined_signal,
     extent=[0, room_width, 0, room_height],
@@ -465,358 +421,163 @@ ax.imshow(
     vmax=-30,
     aspect="auto",
 )
-
 ax.contour(
     X, Y, combined_signal,
-    levels=[threshold],
-    colors="black",
-    linewidths=1.5,
+    levels=[threshold], colors="black", linewidths=1.5,
 )
 
-# Draw walls with material-specific colors and show door gaps.
 for wall in st.session_state.wall_segments:
     x1, y1 = wall["x1"], wall["y1"]
     x2, y2 = wall["x2"], wall["y2"]
     color = MATERIALS[wall["material"]]["color"]
     line_width = max(2.0, min(8.0, wall["thickness"] * 20))
-
     if wall["door_enabled"]:
-        length = float(np.hypot(x2 - x1, y2 - y1))
+        length = float(np.hypot(x2-x1, y2-y1))
         half_fraction = wall["door_width"] / max(length, 1e-9) / 2
-        start = max(0.0, wall["door_center"] - half_fraction)
-        end = min(1.0, wall["door_center"] + half_fraction)
-
-        # Draw the wall on either side of its opening.
+        start = max(0.0, wall["door_center"]-half_fraction)
+        end = min(1.0, wall["door_center"]+half_fraction)
         if start > 0:
             ax.plot(
-                [x1, x1 + start * (x2 - x1)],
-                [y1, y1 + start * (y2 - y1)],
-                color=color, linewidth=line_width,
-                solid_capstyle="butt", zorder=5,
+                [x1, x1+start*(x2-x1)],
+                [y1, y1+start*(y2-y1)],
+                color=color, linewidth=line_width, solid_capstyle="butt", zorder=5,
             )
         if end < 1:
             ax.plot(
-                [x1 + end * (x2 - x1), x2],
-                [y1 + end * (y2 - y1), y2],
-                color=color, linewidth=line_width,
-                solid_capstyle="butt", zorder=5,
+                [x1+end*(x2-x1), x2],
+                [y1+end*(y2-y1), y2],
+                color=color, linewidth=line_width, solid_capstyle="butt", zorder=5,
             )
-        # Small door-leaf indicator across the opening.
-        mid = (start + end) / 2
-        mx = x1 + mid * (x2 - x1)
-        my = y1 + mid * (y2 - y1)
+        mid = (start+end)/2
         ax.plot(
-            [mx], [my], marker="s", markersize=3,
-            color="#FFFFFF", markeredgecolor="#222222",
-            zorder=6,
+            [x1+mid*(x2-x1)], [y1+mid*(y2-y1)],
+            marker="s", markersize=3, color="#FFFFFF",
+            markeredgecolor="#222222", zorder=6,
         )
     else:
         ax.plot(
             [x1, x2], [y1, y2],
-            color=color, linewidth=line_width,
-            solid_capstyle="butt", zorder=5,
+            color=color, linewidth=line_width, solid_capstyle="butt", zorder=5,
         )
 
-# Exterior building outline.
-ax.add_patch(
-    Rectangle(
-        (0, 0), room_width, room_height,
-        fill=False, edgecolor="black",
-        linewidth=2.5, zorder=7,
-    )
-)
-
+ax.add_patch(Rectangle(
+    (0, 0), room_width, room_height,
+    fill=False, edgecolor="black", linewidth=2.5, zorder=7,
+))
 ax.set_xlim(0, room_width)
 ax.set_ylim(0, room_height)
-ax.set_xticks(np.arange(0, room_width + 0.01, 2))
-ax.set_yticks(np.arange(0, room_height + 0.01, 2))
+ax.set_xticks(np.arange(0, room_width+0.01, 2))
+ax.set_yticks(np.arange(0, room_height+0.01, 2))
 ax.tick_params(
-    axis="both",
-    which="both",
-    direction="out",
-    top=True,
-    right=True,
-    labeltop=True,
-    labelright=True,
-    labelsize=7,
+    axis="both", which="both", direction="out",
+    top=True, right=True, labeltop=True, labelright=True, labelsize=7,
 )
 ax.set_xlabel("X position (meters)", fontsize=8)
 ax.set_ylabel("Y position (meters)", fontsize=8)
 ax.grid(False)
 
-buffer = BytesIO()
-fig.savefig(buffer, format="png", dpi=100, pad_inches=0)
-buffer.seek(0)
-background_image = Image.open(buffer).convert("RGBA")
+image_buffer = BytesIO()
+fig.savefig(image_buffer, format="png", dpi=100, pad_inches=0)
+background_image_b64 = base64.b64encode(image_buffer.getvalue()).decode("ascii")
 plt.close(fig)
 
 # ============================================================
-# CREATE INITIAL CANVAS OBJECTS
+# INTERACTIVE FLOOR-PLAN EDITOR
 # ============================================================
-
-initial_drawing = {"version": "4.4.0", "objects": []}
-
-# Existing walls are editable line objects. The floor-plan plot
-# underneath shows their material colors and door openings.
-for wall in st.session_state.wall_segments:
-    x1, y1 = wall["x1"], wall["y1"]
-    x2, y2 = wall["x2"], wall["y2"]
-
-    px1 = plot_pixel_left + x1 * pixels_per_meter_x
-    py1 = plot_pixel_bottom - y1 * pixels_per_meter_y
-    px2 = plot_pixel_left + x2 * pixels_per_meter_x
-    py2 = plot_pixel_bottom - y2 * pixels_per_meter_y
-
-    center_x = (px1 + px2) / 2
-    center_y = (py1 + py2) / 2
-
-    initial_drawing["objects"].append({
-        "type": "Line",
-        "left": center_x,
-        "top": center_y,
-        "width": abs(px2 - px1),
-        "height": abs(py2 - py1),
-        "x1": px1 - center_x,
-        "y1": py1 - center_y,
-        "x2": px2 - center_x,
-        "y2": py2 - center_y,
-        "originX": "center",
-        "originY": "center",
-        # The matplotlib background already draws the wall with its
-        # material color, thickness, and door gap. Keep this Fabric line
-        # invisible so it remains an editing handle without covering them.
-        "stroke": MATERIALS[wall["material"]]["color"],
-        "strokeWidth": max(6, int(wall["thickness"] * 30)),
-        "opacity": 0,
-        "perPixelTargetFind": False,
-        "selectable": True,
-        "evented": True,
-    })
-
-# Router markers.
-for rx, ry in st.session_state.router_positions:
-    center_x = plot_pixel_left + rx * pixels_per_meter_x
-    center_y = plot_pixel_bottom - ry * pixels_per_meter_y
-    initial_drawing["objects"].append({
-        "type": "Rect",
-        "left": center_x - marker_radius,
-        "top": center_y - marker_radius,
-        "width": marker_size,
-        "height": marker_size,
-        "originX": "left",
-        "originY": "top",
-        "fill": "#1565C0",
-        "stroke": "#FFFFFF",
-        "strokeWidth": 3,
-        "hasControls": False,
-        "lockScalingX": True,
-        "lockScalingY": True,
-        "lockRotation": True,
-        "selectable": True,
-        "evented": True,
-    })
-
-# ============================================================
-# DISPLAY INTERACTIVE CANVAS
-# ============================================================
-
-st.subheader("Interactive Floor Plan")
-st.caption(
-    "Draw walls with the line tool. Use the canvas editing toggle "
-    "to select and move walls or routers. Wall material and opening "
-    "properties are edited in the sidebar."
+st.subheader("Floor plan editor")
+st.markdown(
+    '<div class="section-note">Select and move walls, draw new wall segments, or drag routers. '
+    'Clicking a wall selects it and opens its settings in the sidebar.</div>',
+    unsafe_allow_html=True,
 )
 
-canvas_result = st_canvas(
-    fill_color="rgba(21, 101, 192, 0.8)",
-    stroke_width=4,
-    stroke_color="#222222",
-    background_image=background_image,
-    background_image_fit="stretch",
-    update_streamlit=True,
-    height=canvas_height,
-    width=canvas_width,
-    drawing_mode="line",
-    initial_drawing=initial_drawing,
-    key=(
-        f"floorplan_canvas_{room_width}_{room_height}_"
-        f"{router_count}_{st.session_state.canvas_version}"
-    ),
+editor_result = floorplan_editor(
+    walls=st.session_state.wall_segments,
+    routers=st.session_state.router_positions,
+    room_width=room_width,
+    room_height=room_height,
+    canvas_width=canvas_width,
+    canvas_height=canvas_height,
+    plot_left=plot_left,
+    plot_right=plot_right,
+    plot_top=plot_top,
+    plot_bottom=plot_bottom,
+    background_image=background_image_b64,
+    materials=MATERIALS,
+    selected_wall=st.session_state.selected_wall_index,
+    key="wifi-floorplan-editor",
 )
 
-# ============================================================
-# PROCESS CANVAS OBJECTS
-# ============================================================
+# A component event is processed once. Wall metadata and coordinates travel
+# together, avoiding the old list-order property transfer problem.
+if isinstance(editor_result, dict):
+    event_seq = editor_result.get("seq", -1)
+    if event_seq != st.session_state.last_editor_event_seq:
+        st.session_state.last_editor_event_seq = event_seq
+        event_type = editor_result.get("type")
+        incoming_walls = [normalize_wall(w) for w in editor_result.get("walls", [])]
+        incoming_routers = editor_result.get("routers", [])
+        selected_from_canvas = editor_result.get("selected_wall")
+        selection_changed = selected_from_canvas != st.session_state.selected_wall_index
 
-if canvas_result.json_data is not None:
-    objects = canvas_result.json_data.get("objects", [])
-    new_walls = []
-    new_router_positions = []
+        if event_type == "select":
+            st.session_state.selected_wall_index = selected_from_canvas
+            if selection_changed:
+                st.rerun()
+        elif event_type == "change":
+            safe_routers = []
+            for point in incoming_routers[:router_count]:
+                if isinstance(point, (list, tuple)) and len(point) >= 2:
+                    safe_routers.append((
+                        float(np.clip(float(point[0]), 0, room_width)),
+                        float(np.clip(float(point[1]), 0, room_height)),
+                    ))
+            while len(safe_routers) < router_count:
+                safe_routers.append((room_width/2, room_height/2))
 
-    for obj in objects:
-        obj_type = obj.get("type", "").lower()
-
-        if obj_type == "line":
-            left = float(obj.get("left", 0))
-            top = float(obj.get("top", 0))
-            scale_x = float(obj.get("scaleX", 1))
-            scale_y = float(obj.get("scaleY", 1))
-
-            if all(k in obj for k in ["x1", "y1", "x2", "y2"]):
-                px1 = left + float(obj["x1"]) * scale_x
-                py1 = top + float(obj["y1"]) * scale_y
-                px2 = left + float(obj["x2"]) * scale_x
-                py2 = top + float(obj["y2"]) * scale_y
-            else:
-                width = float(obj.get("width", 0)) * scale_x
-                height = float(obj.get("height", 0)) * scale_y
-                px1 = left - width / 2
-                py1 = top - height / 2
-                px2 = left + width / 2
-                py2 = top + height / 2
-                if obj.get("flipX", False):
-                    px1, px2 = px2, px1
-                if obj.get("flipY", False):
-                    py1, py2 = py2, py1
-
-            px1 = float(np.clip(px1, plot_pixel_left, plot_pixel_right))
-            px2 = float(np.clip(px2, plot_pixel_left, plot_pixel_right))
-            py1 = float(np.clip(py1, plot_pixel_top, plot_pixel_bottom))
-            py2 = float(np.clip(py2, plot_pixel_top, plot_pixel_bottom))
-
-            wall_x1 = (px1 - plot_pixel_left) / pixels_per_meter_x
-            wall_y1 = (plot_pixel_bottom - py1) / pixels_per_meter_y
-            wall_x2 = (px2 - plot_pixel_left) / pixels_per_meter_x
-            wall_y2 = (plot_pixel_bottom - py2) / pixels_per_meter_y
-
-            length = np.hypot(wall_x2 - wall_x1, wall_y2 - wall_y1)
-            if length >= 0.2:
-                new_walls.append((
-                    float(wall_x1), float(wall_y1),
-                    float(wall_x2), float(wall_y2),
-                ))
-
-        elif obj_type == "rect":
-            obj_width = float(obj.get("width", marker_size))
-            obj_height = float(obj.get("height", marker_size))
-            obj_width *= float(obj.get("scaleX", 1))
-            obj_height *= float(obj.get("scaleY", 1))
-            left = float(obj.get("left", 0))
-            top = float(obj.get("top", 0))
-            origin_x = obj.get("originX", "left")
-            origin_y = obj.get("originY", "top")
-
-            if origin_x == "center":
-                center_x = left
-            elif origin_x == "right":
-                center_x = left - obj_width / 2
-            else:
-                center_x = left + obj_width / 2
-
-            if origin_y == "center":
-                center_y = top
-            elif origin_y == "bottom":
-                center_y = top - obj_height / 2
-            else:
-                center_y = top + obj_height / 2
-
-            center_x = np.clip(center_x, plot_pixel_left, plot_pixel_right)
-            center_y = np.clip(center_y, plot_pixel_top, plot_pixel_bottom)
-
-            rx = (center_x - plot_pixel_left) / pixels_per_meter_x
-            ry = (plot_pixel_bottom - center_y) / pixels_per_meter_y
-            new_router_positions.append((
-                float(np.clip(rx, 0, room_width)),
-                float(np.clip(ry, 0, room_height)),
-            ))
-
-    # Retain wall properties by list order. New lines receive defaults.
-    if len(new_router_positions) == router_count:
-        rebuilt_walls = []
-        for i, coords in enumerate(new_walls):
-            if i < len(st.session_state.wall_segments):
-                old = st.session_state.wall_segments[i]
-                rebuilt_walls.append(make_wall(
-                    *coords,
-                    material=old["material"],
-                    thickness=old["thickness"],
-                    door_enabled=old["door_enabled"],
-                    door_center=old["door_center"],
-                    door_width=old["door_width"],
-                ))
-            else:
-                rebuilt_walls.append(make_wall(*coords))
-
-        walls_changed = (
-            len(rebuilt_walls) != len(st.session_state.wall_segments)
-            or any(
-                not np.allclose(
-                    [a["x1"], a["y1"], a["x2"], a["y2"]],
-                    [b["x1"], b["y1"], b["x2"], b["y2"]],
-                    atol=0.02,
-                )
-                for a, b in zip(
-                    rebuilt_walls,
-                    st.session_state.wall_segments,
-                )
+            walls_changed = not walls_equal(incoming_walls, st.session_state.wall_segments)
+            routers_changed = any(
+                np.linalg.norm(np.asarray(safe_routers[i])-np.asarray(st.session_state.router_positions[i])) > 0.005
+                for i in range(router_count)
             )
-        )
-
-        routers_changed = any(
-            np.linalg.norm(
-                np.array(new_router_positions[i])
-                - np.array(st.session_state.router_positions[i])
-            ) > 0.01
-            for i in range(router_count)
-        )
-
-        if walls_changed or routers_changed:
-            st.session_state.wall_segments = rebuilt_walls
-            st.session_state.router_positions = new_router_positions
-            st.session_state.canvas_version += 1
-            st.rerun()
+            if walls_changed or routers_changed or selection_changed:
+                st.session_state.wall_segments = incoming_walls
+                st.session_state.router_positions = safe_routers
+                st.session_state.selected_wall_index = selected_from_canvas
+                st.session_state.canvas_version += 1
+                st.rerun()
 
 # ============================================================
-# RESULTS
+# RESULTS AND SUMMARY
 # ============================================================
-
 st.divider()
-st.subheader("Network Performance")
+st.subheader("Network performance")
+metric_col1, metric_col2, metric_col3 = st.columns(3)
+with metric_col1:
+    st.metric("Estimated coverage", f"{coverage:.2f}%")
+with metric_col2:
+    st.metric("Area below threshold", f"{uncovered:.2f}%")
+with metric_col3:
+    st.metric("Active routers", router_count)
 
-col1, col2, col3 = st.columns(3)
-with col1:
-    st.metric("Coverage", f"{coverage:.2f}%")
-with col2:
-    st.metric("Uncovered Area", f"{uncovered:.2f}%")
-with col3:
-    st.metric("Number of Routers", router_count)
-
-st.subheader("Router Locations")
-for i, (rx, ry) in enumerate(st.session_state.router_positions):
-    st.write(f"**Router {i + 1}:** X = {rx:.2f} m, Y = {ry:.2f} m")
-
-st.subheader("Floor Plan Information")
-st.write(f"Interior wall segments: {len(st.session_state.wall_segments)}")
-if st.session_state.wall_segments:
-    for i, wall in enumerate(st.session_state.wall_segments):
-        material_info = MATERIALS[wall["material"]]
-        door_text = (
-            f", opening {wall['door_width']:.1f} m"
-            if wall["door_enabled"] else ", no opening"
-        )
-        st.write(
-            f"Wall {i + 1}: {wall['material']}, "
-            f"{wall['thickness']:.2f} m thick, "
-            f"reference attenuation "
-            f"{material_info['loss_db_per_reference_thickness']:.1f} dB"
-            f"{door_text}"
-        )
+summary_col1, summary_col2 = st.columns([1, 1])
+with summary_col1:
+    st.markdown("**Router locations**")
+    for i, (rx, ry) in enumerate(st.session_state.router_positions):
+        st.write(f"Router {i+1}: X = {rx:.2f} m · Y = {ry:.2f} m")
+with summary_col2:
+    st.markdown("**Floor-plan summary**")
+    st.write(f"Interior walls: {len(st.session_state.wall_segments)}")
+    if st.session_state.wall_segments:
+        for i, wall in enumerate(st.session_state.wall_segments):
+            opening = f" · opening {wall['door_width']:.1f} m" if wall["door_enabled"] else " · no opening"
+            st.write(
+                f"Wall {i+1}: {wall['material']} · {wall['thickness']:.2f} m{opening}"
+            )
+    else:
+        st.write("No interior walls added.")
 
 st.caption(
-    "Signal strength now includes modeled wall crossings. Each crossing "
-    "adds a material- and thickness-dependent loss. A configured door "
-    "opening removes that wall loss for rays crossing the opening. "
-    "Material losses are simplified assumptions, not measured guarantees. "
-    "This model does not yet account for diffraction, reflections, or "
-    "frequency-dependent material measurements."
+    "Model assumptions: wall crossings add material- and thickness-dependent attenuation, and configured openings remove that wall loss for rays crossing the gap. "
+    "Material losses are illustrative assumptions, not measured guarantees. This simplified model does not yet include diffraction, reflections, or measured frequency-dependent material properties."
 )
