@@ -7,6 +7,7 @@ from matplotlib.ticker import MaxNLocator
 from streamlit_drawable_canvas import st_canvas
 from PIL import Image
 from io import BytesIO
+import math
 
 # ==========================================
 # PAGE CONFIGURATION
@@ -75,29 +76,14 @@ canvas_width = int(room_width * scale)
 canvas_height = int(room_height * scale)
 
 marker_size = 28
-margin = marker_size / 2 + 2
-
-# Plot margins, in fractions of the canvas.
-# These create room for the coordinate axes.
-plot_left = 0.11
-plot_right = 0.93
-plot_bottom = 0.12
-plot_top = 0.88
-
-plot_pixel_left = plot_left * canvas_width
-plot_pixel_right = plot_right * canvas_width
-plot_pixel_top = (1 - plot_top) * canvas_height
-plot_pixel_bottom = (1 - plot_bottom) * canvas_height
-
-plot_pixel_width = plot_pixel_right - plot_pixel_left
-plot_pixel_height = plot_pixel_bottom - plot_pixel_top
+marker_radius = marker_size / 2
 
 # ==========================================
 # FLOOR PLAN WALL LAYOUT
 # ==========================================
 
-# Coordinates are fractions of building width/height.
-# Each wall is a separate segment, leaving gaps for doors.
+# Coordinates are fractions of building dimensions.
+# Gaps between wall segments represent door openings.
 
 walls = [
     # Upper horizontal walls
@@ -118,7 +104,6 @@ walls = [
     (0.70, 0.00, 0.70, 0.35),
 ]
 
-# Convert normalized wall coordinates to meters.
 wall_segments = [
     (
         x1 * room_width,
@@ -146,17 +131,195 @@ if "canvas_version" not in st.session_state:
 positions = list(st.session_state.router_positions)
 
 while len(positions) < router_count:
-    positions.append((room_width / 2, room_height / 2))
+    positions.append(
+        (room_width / 2, room_height / 2)
+    )
 
 positions = positions[:router_count]
 
-positions = [
-    (
-        float(np.clip(rx, 0, room_width)),
-        float(np.clip(ry, 0, room_height))
+# ==========================================
+# FIGURE AND PLOT GEOMETRY
+# ==========================================
+
+plot_left = 0.11
+plot_right = 0.93
+plot_bottom = 0.12
+plot_top = 0.88
+
+plot_pixel_left = plot_left * canvas_width
+plot_pixel_right = plot_right * canvas_width
+
+plot_pixel_top = (1 - plot_top) * canvas_height
+plot_pixel_bottom = (1 - plot_bottom) * canvas_height
+
+plot_pixel_width = (
+    plot_pixel_right - plot_pixel_left
+)
+
+plot_pixel_height = (
+    plot_pixel_bottom - plot_pixel_top
+)
+
+pixels_per_meter_x = plot_pixel_width / room_width
+pixels_per_meter_y = plot_pixel_height / room_height
+
+# Convert the router marker radius into meters.
+router_radius_x = marker_radius / pixels_per_meter_x
+router_radius_y = marker_radius / pixels_per_meter_y
+
+# Additional clearance from walls.
+wall_clearance = 0.08
+
+collision_clearance = (
+    max(router_radius_x, router_radius_y)
+    + wall_clearance
+)
+
+# ==========================================
+# WALL COLLISION DETECTION
+# ==========================================
+
+def point_to_segment_distance(px, py, x1, y1, x2, y2):
+
+    dx = x2 - x1
+    dy = y2 - y1
+
+    length_squared = dx * dx + dy * dy
+
+    if length_squared == 0:
+        return math.hypot(px - x1, py - y1)
+
+    t = (
+        (px - x1) * dx
+        + (py - y1) * dy
+    ) / length_squared
+
+    t = np.clip(t, 0, 1)
+
+    closest_x = x1 + t * dx
+    closest_y = y1 + t * dy
+
+    return math.hypot(
+        px - closest_x,
+        py - closest_y
     )
-    for rx, ry in positions
-]
+
+
+def point_is_clear(px, py):
+
+    # Keep the entire router inside the building.
+    if px < router_radius_x:
+        return False
+
+    if px > room_width - router_radius_x:
+        return False
+
+    if py < router_radius_y:
+        return False
+
+    if py > room_height - router_radius_y:
+        return False
+
+    # Check distance from every interior wall.
+    for x1, y1, x2, y2 in wall_segments:
+
+        distance = point_to_segment_distance(
+            px, py, x1, y1, x2, y2
+        )
+
+        if distance < collision_clearance:
+            return False
+
+    return True
+
+
+def movement_is_clear(start, end):
+
+    start_x, start_y = start
+    end_x, end_y = end
+
+    distance = math.hypot(
+        end_x - start_x,
+        end_y - start_y
+    )
+
+    # Sample the entire movement path.
+    # This prevents a router from jumping through walls.
+    steps = max(
+        2,
+        int(math.ceil(distance / 0.05))
+    )
+
+    for i in range(steps + 1):
+
+        t = i / steps
+
+        px = start_x + t * (end_x - start_x)
+        py = start_y + t * (end_y - start_y)
+
+        if not point_is_clear(px, py):
+            return False
+
+    return True
+
+
+# ==========================================
+# VALIDATE INITIAL ROUTER POSITIONS
+# ==========================================
+
+validated_positions = []
+
+for i, position in enumerate(positions):
+
+    px, py = position
+
+    px = float(np.clip(
+        px,
+        router_radius_x,
+        room_width - router_radius_x
+    ))
+
+    py = float(np.clip(
+        py,
+        router_radius_y,
+        room_height - router_radius_y
+    ))
+
+    if point_is_clear(px, py):
+        validated_positions.append((px, py))
+
+    else:
+        # Find a nearby valid location.
+        found = False
+
+        for radius in np.arange(0.25, 5.01, 0.25):
+
+            for angle in np.linspace(
+                0, 2 * np.pi, 48, endpoint=False
+            ):
+
+                test_x = px + radius * np.cos(angle)
+                test_y = py + radius * np.sin(angle)
+
+                if point_is_clear(test_x, test_y):
+
+                    validated_positions.append(
+                        (float(test_x), float(test_y))
+                    )
+
+                    found = True
+                    break
+
+            if found:
+                break
+
+        if not found:
+            st.error(
+                f"Could not find a valid location for Router {i + 1}."
+            )
+            st.stop()
+
+positions = validated_positions
 
 st.session_state.router_positions = positions
 
@@ -210,11 +373,38 @@ for i, (rx, ry) in enumerate(positions):
 
     manual_positions.append((new_x, new_y))
 
-if any(
-    np.linalg.norm(np.array(new) - np.array(old)) > 0.001
+# ==========================================
+# APPLY MANUAL CHANGES
+# ==========================================
+
+manual_changed = any(
+    np.linalg.norm(
+        np.array(new) - np.array(old)
+    ) > 0.001
     for new, old in zip(manual_positions, positions)
-):
-    st.session_state.router_positions = manual_positions
+)
+
+if manual_changed:
+
+    valid_manual_positions = all(
+        movement_is_clear(old, new)
+        for old, new in zip(positions, manual_positions)
+    )
+
+    if valid_manual_positions:
+
+        st.session_state.router_positions = [
+            (float(x), float(y))
+            for x, y in manual_positions
+        ]
+
+    else:
+        st.warning(
+            "Invalid router position. "
+            "Routers cannot overlap or pass through walls."
+        )
+
+    # Refresh controls using the last valid positions.
     st.session_state.canvas_version += 1
     st.rerun()
 
@@ -229,15 +419,17 @@ y = np.linspace(0, room_height, 150)
 
 X, Y = np.meshgrid(x, y)
 
-reference_loss = 20 * np.log10(frequency) - 27.55
+reference_loss = (
+    20 * np.log10(frequency) - 27.55
+)
 
 router_signals = []
 
 for rx, ry in positions:
 
     distance = np.sqrt(
-        (X - rx) ** 2 +
-        (Y - ry) ** 2
+        (X - rx) ** 2
+        + (Y - ry) ** 2
     )
 
     distance = np.maximum(distance, 1)
@@ -259,10 +451,10 @@ coverage = np.mean(
 ) * 100
 
 # ==========================================
-# GENERATE FLOOR PLAN AND HEATMAP
+# GENERATE HEATMAP AND FLOOR PLAN
 # ==========================================
 
-fig, ax = plt.subplots(
+fig = plt.figure(
     figsize=(
         canvas_width / 100,
         canvas_height / 100
@@ -270,16 +462,19 @@ fig, ax = plt.subplots(
     dpi=100
 )
 
-fig.subplots_adjust(
-    left=plot_left,
-    right=plot_right,
-    bottom=plot_bottom,
-    top=plot_top
-)
+ax = fig.add_axes([
+    plot_left,
+    plot_bottom,
+    plot_right - plot_left,
+    plot_top - plot_bottom
+])
 
 ax.imshow(
     combined_signal,
-    extent=[0, room_width, 0, room_height],
+    extent=[
+        0, room_width,
+        0, room_height
+    ],
     origin="lower",
     cmap="RdYlGn",
     vmin=-90,
@@ -301,6 +496,7 @@ ax.contour(
 
 # Interior walls
 for x1, y1, x2, y2 in wall_segments:
+
     ax.plot(
         [x1, x2],
         [y1, y2],
@@ -330,9 +526,13 @@ ax.add_patch(
 ax.set_xlim(0, room_width)
 ax.set_ylim(0, room_height)
 
-# Show coordinate values on all four sides.
-ax.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
-ax.yaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
+ax.xaxis.set_major_locator(
+    MaxNLocator(nbins=6, integer=True)
+)
+
+ax.yaxis.set_major_locator(
+    MaxNLocator(nbins=6, integer=True)
+)
 
 ax.tick_params(
     axis="both",
@@ -353,11 +553,17 @@ ax.tick_params(
     pad=3
 )
 
-ax.set_xlabel("X position (meters)", fontsize=9, labelpad=5)
-ax.set_ylabel("Y position (meters)", fontsize=9, labelpad=5)
+ax.set_xlabel(
+    "X position (meters)",
+    fontsize=9,
+    labelpad=5
+)
 
-ax.xaxis.set_label_position("bottom")
-ax.yaxis.set_label_position("left")
+ax.set_ylabel(
+    "Y position (meters)",
+    fontsize=9,
+    labelpad=5
+)
 
 ax.set_facecolor("white")
 
@@ -378,7 +584,9 @@ plt.close(fig)
 
 buffer.seek(0)
 
-background_image = Image.open(buffer).convert("RGB")
+background_image = Image.open(
+    buffer
+).convert("RGB")
 
 # ==========================================
 # CREATE ROUTER OBJECTS
@@ -388,41 +596,48 @@ router_objects = []
 
 for rx, ry in positions:
 
+    # Convert meter coordinates into actual
+    # plotted pixel coordinates.
+
     center_x = (
         plot_pixel_left
-        + (rx / room_width) * plot_pixel_width
+        + rx * pixels_per_meter_x
     )
 
     center_y = (
         plot_pixel_bottom
-        - (ry / room_height) * plot_pixel_height
-    )
-
-    center_x = np.clip(
-        center_x,
-        plot_pixel_left + margin,
-        plot_pixel_right - margin
-    )
-
-    center_y = np.clip(
-        center_y,
-        plot_pixel_top + margin,
-        plot_pixel_bottom - margin
+        - ry * pixels_per_meter_y
     )
 
     router_objects.append({
+
         "type": "Rect",
-        "left": center_x - marker_size / 2,
-        "top": center_y - marker_size / 2,
+
+        # Fabric uses left/top as the object origin.
+        # Explicitly specify this so center calculations
+        # remain consistent.
+
+        "originX": "left",
+        "originY": "top",
+
+        "left": center_x - marker_radius,
+        "top": center_y - marker_radius,
+
         "width": marker_size,
         "height": marker_size,
+
+        "scaleX": 1,
+        "scaleY": 1,
+
         "fill": "#1565C0",
         "stroke": "#FFFFFF",
         "strokeWidth": 3,
+
         "hasControls": False,
         "lockScalingX": True,
         "lockScalingY": True,
         "lockRotation": True,
+
         "selectable": True,
         "evented": True
     })
@@ -446,13 +661,19 @@ canvas_result = st_canvas(
     fill_color="rgba(21, 101, 192, 0.8)",
     stroke_width=2,
     stroke_color="#FFFFFF",
+
     background_image=background_image,
     background_image_fit="stretch",
+
     update_streamlit=True,
+
     height=canvas_height,
     width=canvas_width,
+
     drawing_mode="freedraw",
+
     initial_drawing=initial_drawing,
+
     key=(
         f"router_canvas_{room_width}_"
         f"{room_height}_{router_count}_"
@@ -466,7 +687,9 @@ canvas_result = st_canvas(
 
 if canvas_result.json_data is not None:
 
-    objects = canvas_result.json_data.get("objects", [])
+    objects = canvas_result.json_data.get(
+        "objects", []
+    )
 
     updated_positions = []
 
@@ -475,42 +698,46 @@ if canvas_result.json_data is not None:
         if obj.get("type", "").lower() != "rect":
             continue
 
-        center_x = (
-            obj["left"]
-            + obj["width"] * obj.get("scaleX", 1) / 2
+        obj_width = (
+            obj["width"]
+            * obj.get("scaleX", 1)
         )
 
-        center_y = (
-            obj["top"]
-            + obj["height"] * obj.get("scaleY", 1) / 2
+        obj_height = (
+            obj["height"]
+            * obj.get("scaleY", 1)
         )
 
-        # Keep router inside the actual building area.
-        center_x = np.clip(
-            center_x,
-            plot_pixel_left + margin,
-            plot_pixel_right - margin
-        )
+        origin_x = obj.get("originX", "left")
+        origin_y = obj.get("originY", "top")
 
-        center_y = np.clip(
-            center_y,
-            plot_pixel_top + margin,
-            plot_pixel_bottom - margin
-        )
+        # Calculate the true center of the Fabric object.
+        if origin_x == "center":
+            center_x = obj["left"]
+        elif origin_x == "right":
+            center_x = obj["left"] - obj_width / 2
+        else:
+            center_x = obj["left"] + obj_width / 2
 
+        if origin_y == "center":
+            center_y = obj["top"]
+        elif origin_y == "bottom":
+            center_y = obj["top"] - obj_height / 2
+        else:
+            center_y = obj["top"] + obj_height / 2
+
+        # Convert canvas pixels back into meters.
         rx = (
-            (center_x - plot_pixel_left)
-            / plot_pixel_width
-            * room_width
-        )
+            center_x - plot_pixel_left
+        ) / pixels_per_meter_x
 
         ry = (
-            (plot_pixel_bottom - center_y)
-            / plot_pixel_height
-            * room_height
-        )
+            plot_pixel_bottom - center_y
+        ) / pixels_per_meter_y
 
-        updated_positions.append((float(rx), float(ry)))
+        updated_positions.append(
+            (float(rx), float(ry))
+        )
 
     if len(updated_positions) == router_count:
 
@@ -518,12 +745,37 @@ if canvas_result.json_data is not None:
             np.linalg.norm(
                 np.array(new) - np.array(old)
             ) > 0.01
-            for new, old in zip(updated_positions, positions)
+            for new, old in zip(
+                updated_positions,
+                positions
+            )
         )
 
         if changed:
 
-            st.session_state.router_positions = updated_positions
+            valid_movement = all(
+                movement_is_clear(old, new)
+                for old, new in zip(
+                    positions,
+                    updated_positions
+                )
+            )
+
+            if valid_movement:
+
+                st.session_state.router_positions = (
+                    updated_positions
+                )
+
+            else:
+
+                st.warning(
+                    "Router movement rejected. "
+                    "Routers cannot overlap walls "
+                    "or pass through them."
+                )
+
+            # Rebuild canvas from the accepted positions.
             st.session_state.canvas_version += 1
             st.rerun()
 
@@ -535,21 +787,35 @@ st.header("Simulation Results")
 
 col1, col2, col3 = st.columns(3)
 
-col1.metric("Coverage", f"{coverage:.2f}%")
-col2.metric("Uncovered Area", f"{100 - coverage:.2f}%")
-col3.metric("Number of Routers", router_count)
+col1.metric(
+    "Coverage",
+    f"{coverage:.2f}%"
+)
+
+col2.metric(
+    "Uncovered Area",
+    f"{100 - coverage:.2f}%"
+)
+
+col3.metric(
+    "Number of Routers",
+    router_count
+)
 
 st.subheader("Router Positions")
 
 for i, (rx, ry) in enumerate(positions):
+
     st.write(
         f"Router {i + 1}: "
-        f"X = {rx:.2f} m, Y = {ry:.2f} m"
+        f"X = {rx:.2f} m, "
+        f"Y = {ry:.2f} m"
     )
 
 st.caption(
     "Current model: simplified indoor path-loss model. "
-    "Interior walls are currently visual only. "
+    "Interior walls currently affect router placement "
+    "but do not yet attenuate the wireless signal. "
     "Material attenuation, shadowing, and interference "
     "will be integrated in later development stages."
 )
