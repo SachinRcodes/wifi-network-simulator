@@ -175,6 +175,72 @@ def reference_path_loss_db(frequency_mhz):
     return 20.0 * np.log10(float(frequency_mhz)) - 27.55
 
 
+def _gaussian_filter_1d(field, sigma_cells, axis):
+    """Apply one axis of a Gaussian filter using NumPy only (no SciPy dependency)."""
+    sigma = float(sigma_cells)
+    if sigma < 0.35:
+        return field
+
+    radius = max(1, int(np.ceil(3.0 * sigma)))
+    coordinates = np.arange(-radius, radius + 1, dtype=float)
+    kernel = np.exp(-0.5 * (coordinates / sigma) ** 2)
+    kernel /= np.sum(kernel)
+
+    pad_width = [(0, 0)] * field.ndim
+    pad_width[axis] = (radius, radius)
+    padded = np.pad(field, pad_width, mode="reflect")
+    return np.apply_along_axis(
+        lambda values: np.convolve(values, kernel, mode="valid"),
+        axis,
+        padded,
+    )
+
+
+def sample_shadowing_field(
+    rng,
+    standard_deviation_db,
+    shape,
+    distribution,
+    spatial_mode="Independent random",
+    smoothing_sigma_m=1.0,
+    grid_spacing_x_m=1.0,
+    grid_spacing_y_m=1.0,
+):
+    """Draw a shadowing field, optionally applying spatial Gaussian smoothing.
+
+    Smoothing is applied to the random field, then the result is re-centered and
+    rescaled so the requested SD remains comparable between spatial modes.
+    """
+    sd = float(standard_deviation_db)
+    if sd <= 0:
+        return np.zeros(shape, dtype=float)
+
+    if distribution == "Gaussian (normal)":
+        field = rng.normal(0.0, 1.0, size=shape)
+    elif distribution == "Uniform":
+        # A unit-variance uniform field, later normalized to the requested SD.
+        field = rng.uniform(-np.sqrt(3.0), np.sqrt(3.0), size=shape)
+    else:
+        raise ValueError(f"Unsupported shadowing distribution: {distribution}")
+
+    if spatial_mode == "Gaussian-smoothed (spatially correlated)":
+        sigma_x_cells = float(smoothing_sigma_m) / max(float(grid_spacing_x_m), 1e-9)
+        sigma_y_cells = float(smoothing_sigma_m) / max(float(grid_spacing_y_m), 1e-9)
+        field = _gaussian_filter_1d(field, sigma_x_cells, axis=1)
+        field = _gaussian_filter_1d(field, sigma_y_cells, axis=0)
+    elif spatial_mode != "Independent random":
+        raise ValueError(f"Unsupported shadowing spatial mode: {spatial_mode}")
+
+    # Keep the realized field at the requested mean and standard deviation.
+    field = field - float(np.mean(field))
+    realized_sd = float(np.std(field))
+    if realized_sd > 1e-12:
+        field = field * (sd / realized_sd)
+    else:
+        field = np.zeros(shape, dtype=float)
+    return field
+
+
 def calculate_noise_floor_dbm(bandwidth_mhz=20.0, noise_figure_db=7.0, temperature_k=290.0):
     boltzmann = 1.380649e-23
     bandwidth_hz = float(bandwidth_mhz) * 1e6
@@ -573,15 +639,26 @@ def optimize_router_positions(
 
 def run_monte_carlo(positions, walls, width, height, frequency_mhz, tx_dbm,
                     exponent, threshold_dbm, wall_loss_scale, channels,
-                    noise_floor_dbm, shadowing_sd_db, trials, seed=2026):
-    """Independent point-wise log-normal shadowing approximation in dB."""
+                    noise_floor_dbm, shadowing_sd_db, trials, seed=2026,
+                    distribution="Gaussian (normal)",
+                    spatial_mode="Independent random", smoothing_sigma_m=1.0):
+    """Run shadowing trials with independent or spatially smoothed random fields."""
     gx = np.linspace(0.0, width, 90)
     gy = np.linspace(0.0, height, 68)
     Xg, Yg = np.meshgrid(gx, gy)
+    dx_m = float(gx[1] - gx[0]) if len(gx) > 1 else 1.0
+    dy_m = float(gy[1] - gy[0]) if len(gy) > 1 else 1.0
     rng = np.random.default_rng(seed)
     coverage_values, mean_sinr_values, min_sinr_values = [], [], []
     for _ in range(int(trials)):
-        shadowing = [rng.normal(0.0, shadowing_sd_db, size=Xg.shape) for _ in positions]
+        shadowing = [
+            sample_shadowing_field(
+                rng, shadowing_sd_db, Xg.shape, distribution,
+                spatial_mode=spatial_mode, smoothing_sigma_m=smoothing_sigma_m,
+                grid_spacing_x_m=dx_m, grid_spacing_y_m=dy_m,
+            )
+            for _ in positions
+        ]
         powers = compute_router_power_grid(
             Xg, Yg, positions, walls, frequency_mhz, tx_dbm, exponent,
             wall_loss_scale, shadowing_db=shadowing,
@@ -595,6 +672,9 @@ def run_monte_carlo(positions, walls, width, height, frequency_mhz, tx_dbm,
         "coverage": np.asarray(coverage_values),
         "mean_sinr": np.asarray(mean_sinr_values),
         "min_sinr": np.asarray(min_sinr_values),
+        "distribution": distribution,
+        "spatial_mode": spatial_mode,
+        "smoothing_sigma_m": float(smoothing_sigma_m),
     }
 
 
@@ -692,6 +772,29 @@ with st.sidebar:
         temperature_k = st.slider("Temperature (K)", 250, 330, 290, 5)
 
     with st.expander("Shadowing model", expanded=False):
+        shadowing_distribution = st.selectbox(
+            "Underlying random-value distribution",
+            ["Gaussian (normal)", "Uniform"],
+            index=0,
+            help=(
+                "This controls the starting random values. Gaussian values cluster around "
+                "zero; uniform values are spread over a bounded range."
+            ),
+        )
+        shadowing_spatial_mode = st.selectbox(
+            "Spatial shadowing pattern",
+            ["Independent random", "Gaussian-smoothed (spatially correlated)"],
+            index=0,
+            help=(
+                "Independent random gives a speckled field. Gaussian-smoothed applies a "
+                "2D Gaussian filter so nearby locations have similar shadowing values."
+            ),
+        )
+        shadowing_smoothing_sigma_m = st.slider(
+            "Gaussian smoothing scale (meters)", 0.25, 3.0, 1.0, 0.25,
+            disabled=(shadowing_spatial_mode != "Gaussian-smoothed (spatially correlated)"),
+            help="Larger values create broader, smoother regions. This is the Gaussian kernel's sigma.",
+        )
         live_shadowing_enabled = st.checkbox("Include shadowing in the live heatmap", value=False)
         live_shadowing_sd = st.slider("Live shadowing standard deviation (dB)", 0.0, 10.0, 4.0, 0.5)
         live_shadowing_seed = st.number_input("Live shadowing seed", min_value=0, max_value=999999,
@@ -870,7 +973,18 @@ X, Y = np.meshgrid(x, y)
 live_shadowing = None
 if live_shadowing_enabled and live_shadowing_sd > 0:
     rng_live = np.random.default_rng(int(live_shadowing_seed))
-    live_shadowing = [rng_live.normal(0.0, live_shadowing_sd, size=X.shape) for _ in active_positions]
+    dx_live = float(x[1] - x[0]) if len(x) > 1 else 1.0
+    dy_live = float(y[1] - y[0]) if len(y) > 1 else 1.0
+    live_shadowing = [
+        sample_shadowing_field(
+            rng_live, live_shadowing_sd, X.shape, shadowing_distribution,
+            spatial_mode=shadowing_spatial_mode,
+            smoothing_sigma_m=shadowing_smoothing_sigma_m,
+            grid_spacing_x_m=dx_live,
+            grid_spacing_y_m=dy_live,
+        )
+        for _ in active_positions
+    ]
 
 router_power_grids, wall_crossing_grids = compute_router_power_grid(
     X, Y, active_positions, st.session_state.wall_segments,
@@ -1213,7 +1327,16 @@ with tab_optimizer:
 
 with tab_validation:
     st.subheader("Statistical robustness testing")
-    st.caption("Each trial draws a new independent Gaussian shadowing field in dB. This is a simplified variability model, not a calibrated spatially correlated indoor channel model.")
+    spatial_description = (
+        f"Gaussian-smoothed fields (sigma = {shadowing_smoothing_sigma_m:.2f} m)"
+        if shadowing_spatial_mode == "Gaussian-smoothed (spatially correlated)"
+        else "independent point-by-point fields"
+    )
+    st.caption(
+        f"Each trial draws a new {shadowing_distribution.lower()} shadowing field using {spatial_description}. "
+        "The selected distribution and spatial pattern are used for both the live heatmap and robustness trials. "
+        "Spatial smoothing is a simplified correlation model, not a calibrated indoor channel model."
+    )
     validation_cols = st.columns(3)
     with validation_cols[0]:
         validation_trials = st.slider("Number of trials", 5, 50, 20, 5, key="validation_trials")
@@ -1233,13 +1356,31 @@ with tab_validation:
                     frequency, transmit_power, path_loss_exponent, threshold, wall_loss_scale,
                     st.session_state.channel_assignments[:count], noise_floor_dbm,
                     validation_sd, validation_trials, int(validation_seed),
+                    distribution=shadowing_distribution,
+                    spatial_mode=shadowing_spatial_mode,
+                    smoothing_sigma_m=shadowing_smoothing_sigma_m,
                 )
         st.session_state.validation_result = {
             "comparisons": comparisons, "trials": validation_trials,
             "sd": validation_sd, "seed": int(validation_seed),
+            "distribution": shadowing_distribution,
+            "spatial_mode": shadowing_spatial_mode,
+            "smoothing_sigma_m": float(shadowing_smoothing_sigma_m),
         }
     validation = st.session_state.validation_result
     if validation:
+        saved_pattern = validation.get("spatial_mode", "Independent random")
+        saved_sigma = validation.get("smoothing_sigma_m", 1.0)
+        pattern_text = (
+            f"Gaussian-smoothed, sigma {saved_sigma:.2f} m"
+            if saved_pattern == "Gaussian-smoothed (spatially correlated)"
+            else "independent"
+        )
+        st.caption(
+            f"Showing saved results from {validation.get('distribution', 'Gaussian (normal)')} "
+            f"{pattern_text} shadowing ({validation['trials']} trials, SD {validation['sd']:.1f} dB). "
+            "Run the test again to use changed settings."
+        )
         comparison_rows = []
         for count in (1, 2, 3):
             values = validation["comparisons"][count]
@@ -1407,10 +1548,16 @@ with tab_experiments:
                     wall_loss_scale, st.session_state.channel_assignments[:count],
                     noise_floor_dbm, size_shadowing_sd, size_trials,
                     seed=3000 + int(factor * 100),
+                    distribution=shadowing_distribution,
+                    spatial_mode=shadowing_spatial_mode,
+                    smoothing_sigma_m=shadowing_smoothing_sigma_m,
                 )
             benchmark[size_label] = scenario_rows
         st.session_state.building_size_benchmark = {
             "results": benchmark, "trials": size_trials, "sd": size_shadowing_sd,
+            "distribution": shadowing_distribution,
+            "spatial_mode": shadowing_spatial_mode,
+            "smoothing_sigma_m": float(shadowing_smoothing_sigma_m),
         }
     if st.session_state.get("building_size_benchmark"):
         benchmark = st.session_state.building_size_benchmark
@@ -1437,7 +1584,7 @@ with tab_model:
 
 **Building materials.** Each wall crossing adds an illustrative material loss scaled by wall thickness. An enabled opening removes that wall's attenuation for rays crossing the opening.
 
-**Shadowing.** Random shadowing is added in dB using a Gaussian distribution. In this app it is an independent point-wise approximation; real indoor shadowing is spatially correlated and depends on the building and environment.
+**Shadowing.** Random shadowing is added in dB using the selected underlying distribution. The spatial pattern can be independent point-by-point noise or a Gaussian-smoothed field. Gaussian smoothing creates spatially correlated regions in which nearby locations tend to have similar shadowing values. The smoothed field is re-centered and rescaled to preserve the selected standard deviation. This is a simplified spatial-correlation model, not a site-calibrated indoor channel model.
 
 **Noise and SINR.** Thermal noise is calculated from Boltzmann's constant, temperature, and bandwidth, then receiver noise figure is added. The strongest received router is selected as the serving router. Other routers on the same configured channel are treated as interference.
 
