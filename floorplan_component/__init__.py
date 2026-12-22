@@ -44,5 +44,5 @@ def floorplan_editor(
         key=key,
         default=None,
         width=int(canvas_width),
-        height=int(canvas_height) + 58,
+        height=int(canvas_height) + 90,
     )
