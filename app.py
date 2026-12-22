@@ -203,8 +203,7 @@ def calculate_sinr(power_grids, channel_assignments, noise_floor_dbm):
     for idx, router_power in enumerate(power_grids):
         same_channel = np.asarray(channel_assignments, dtype=int) == int(channel_assignments[idx])
         # A router contributes interference only where another router is serving.
-        serving_elsewhere = serving_index != idx
-        if np.any(same_channel) and np.any(serving_elsewhere):
+        if np.any(same_channel):
             contributes = np.zeros_like(serving_index, dtype=bool)
             for other_idx, same in enumerate(same_channel):
                 if other_idx != idx and same:
@@ -317,7 +316,8 @@ def channel_search(power_grids, noise_floor_dbm, channel_pool):
 
 def evaluate_layout(positions, walls, width, height, frequency_mhz, tx_dbm, exponent,
                     threshold_dbm, wall_loss_scale, channels, noise_floor_dbm,
-                    grid_x=100, grid_y=75, objective="coverage"):
+                    grid_x=80, grid_y=60, objective="coverage"):
+    """Evaluate a router layout on a consistent grid."""
     gx = np.linspace(0.0, width, grid_x)
     gy = np.linspace(0.0, height, grid_y)
     Xg, Yg = np.meshgrid(gx, gy)
@@ -325,81 +325,186 @@ def evaluate_layout(positions, walls, width, height, frequency_mhz, tx_dbm, expo
         Xg, Yg, positions, walls, frequency_mhz, tx_dbm, exponent, wall_loss_scale
     )
     signal = combine_signal_strength(powers)
+    coverage = coverage_percentage(signal, threshold_dbm)
+
     if objective == "SINR":
         sinr = calculate_sinr(powers, channels[:len(positions)], noise_floor_dbm)
-        return float(np.mean(sinr)), coverage_percentage(signal, threshold_dbm), float(np.min(sinr))
-    return coverage_percentage(signal, threshold_dbm), coverage_percentage(signal, threshold_dbm), float(np.min(signal))
+        return float(np.mean(sinr)), coverage, float(np.min(sinr))
+
+    # Use the fifth-percentile signal, rather than one unusually weak
+    # grid point, as the secondary objective when coverage is tied.
+    return coverage, coverage, float(np.percentile(signal, 5))
 
 
-def optimize_router_positions(positions, walls, width, height, frequency_mhz, tx_dbm,
-                              exponent, threshold_dbm, wall_loss_scale, channels,
-                              noise_floor_dbm, objective="coverage"):
-    """Coordinate-descent search. Auto candidates are kept off wall centerlines."""
-    working = [tuple(map(float, p)) for p in positions]
-    before_score, before_coverage, before_minimum = evaluate_layout(
-        working, walls, width, height, frequency_mhz, tx_dbm, exponent,
-        threshold_dbm, wall_loss_scale, channels, noise_floor_dbm,
-        objective=objective,
-    )
-    coarse_x = np.linspace(0.0, width, 8)
-    coarse_y = np.linspace(0.0, height, 7)
+def optimize_router_positions(
+    positions, walls, width, height, frequency_mhz, tx_dbm,
+    exponent, threshold_dbm, wall_loss_scale, channels,
+    noise_floor_dbm, objective="coverage", candidate_cols=9,
+    candidate_rows=7, refinement_rounds=2,
+):
+    """Greedy placement followed by multi-order coordinate descent.
 
-    for router_idx in range(len(working)):
-        candidates = [(float(cx), float(cy)) for cy in coarse_y for cx in coarse_x]
-        candidates += [working[router_idx]]
-        best_position = working[router_idx]
-        best_score = -np.inf
+    Coverage objective: maximize coverage, then fifth-percentile RSSI.
+    SINR objective: maximize average SINR, then coverage, then minimum SINR.
+    """
+    router_count = len(positions)
+    if router_count == 0:
+        return None
+
+    def valid_position(candidate, existing_positions):
+        x0, y0 = candidate
+        if not (0.0 <= x0 <= width and 0.0 <= y0 <= height):
+            return False
+        if point_is_on_wall(candidate, walls, tolerance=0.07):
+            return False
+        return not any(
+            np.hypot(x0 - other[0], y0 - other[1]) < 0.45
+            for other in existing_positions
+        )
+
+    # Cache repeated layout evaluations. Coordinate-descent orders can
+    # revisit identical layouts, so this avoids unnecessary model runs.
+    score_cache = {}
+
+    def score_layout(layout):
+        cache_key = tuple((round(p[0], 5), round(p[1], 5)) for p in layout)
+        if cache_key not in score_cache:
+            score_cache[cache_key] = evaluate_layout(
+                layout, walls, width, height, frequency_mhz, tx_dbm,
+                exponent, threshold_dbm, wall_loss_scale, channels,
+                noise_floor_dbm, grid_x=70, grid_y=52,
+                objective=objective,
+            )
+        return score_cache[cache_key]
+
+    def score_key(result):
+        primary, coverage_value, minimum_value = result
+        if objective == "SINR":
+            return primary, coverage_value, minimum_value
+        return coverage_value, minimum_value
+
+    def is_better(candidate_result, current_result):
+        return current_result is None or score_key(candidate_result) > score_key(current_result)
+
+    # --------------------------------------------------------
+    # 1. Greedy placement: choose the strongest one-router site,
+    #    then add each router where it improves the whole layout.
+    # --------------------------------------------------------
+    candidate_x = np.linspace(0.0, width, int(candidate_cols))
+    candidate_y = np.linspace(0.0, height, int(candidate_rows))
+    candidates = [
+        (float(cx), float(cy))
+        for cy in candidate_y
+        for cx in candidate_x
+    ]
+
+    greedy_positions = []
+    for _router_number in range(router_count):
+        best_candidate = None
+        best_result = None
+
         for candidate in candidates:
-            if point_is_on_wall(candidate, walls, tolerance=0.07):
+            if not valid_position(candidate, greedy_positions):
                 continue
-            if any(i != router_idx and np.hypot(candidate[0] - p[0], candidate[1] - p[1]) < 0.45
-                   for i, p in enumerate(working)):
-                continue
-            trial = list(working)
-            trial[router_idx] = candidate
-            score, _, _ = evaluate_layout(
-                trial, walls, width, height, frequency_mhz, tx_dbm, exponent,
-                threshold_dbm, wall_loss_scale, channels, noise_floor_dbm,
-                grid_x=80, grid_y=60, objective=objective,
-            )
-            if score > best_score:
-                best_score, best_position = score, candidate
-        working[router_idx] = best_position
+            trial = greedy_positions + [candidate]
+            result = score_layout(trial)
+            if is_better(result, best_result):
+                best_result = result
+                best_candidate = candidate
 
-        # Local refinement around the coarse winner.
-        dx = width / 7.0
-        dy = height / 6.0
-        fine_candidates = [
-            (float(np.clip(best_position[0] + ox * dx / 4.0, 0.0, width)),
-             float(np.clip(best_position[1] + oy * dy / 4.0, 0.0, height)))
-            for ox in range(-2, 3) for oy in range(-2, 3)
-        ]
-        refined_position = best_position
-        refined_score = best_score
-        for candidate in fine_candidates:
-            if point_is_on_wall(candidate, walls, tolerance=0.07):
-                continue
-            if any(i != router_idx and np.hypot(candidate[0] - p[0], candidate[1] - p[1]) < 0.45
-                   for i, p in enumerate(working)):
-                continue
-            trial = list(working)
-            trial[router_idx] = candidate
-            score, _, _ = evaluate_layout(
-                trial, walls, width, height, frequency_mhz, tx_dbm, exponent,
-                threshold_dbm, wall_loss_scale, channels, noise_floor_dbm,
-                grid_x=80, grid_y=60, objective=objective,
-            )
-            if score > refined_score:
-                refined_score, refined_position = score, candidate
-        working[router_idx] = refined_position
+        if best_candidate is None:
+            # Do not silently return a layout with fewer routers than
+            # requested. The user can adjust the floor plan or count.
+            return None
 
-    after_score, after_coverage, after_minimum = evaluate_layout(
-        working, walls, width, height, frequency_mhz, tx_dbm, exponent,
-        threshold_dbm, wall_loss_scale, channels, noise_floor_dbm,
-        objective=objective,
+        greedy_positions.append(best_candidate)
+
+    # --------------------------------------------------------
+    # 2. Include the user's current layout as another starting point
+    #    when it satisfies the automatic-placement constraints.
+    # --------------------------------------------------------
+    original_positions = [
+        (float(point[0]), float(point[1]))
+        for point in positions
+    ]
+    original_is_valid = all(
+        valid_position(
+            original_positions[index],
+            original_positions[:index] + original_positions[index + 1:],
+        )
+        for index in range(len(original_positions))
     )
+
+    starting_layouts = [greedy_positions]
+    if original_is_valid:
+        starting_layouts.append(original_positions)
+
+    # With three routers, this evaluates all six update orders.
+    update_orders = list(itertools.permutations(range(router_count)))
+    best_overall_positions = None
+    best_overall_result = None
+
+    initial_dx = width / max(int(candidate_cols) - 1, 1)
+    initial_dy = height / max(int(candidate_rows) - 1, 1)
+
+    # --------------------------------------------------------
+    # 3. Multi-start, multi-order coordinate descent
+    # --------------------------------------------------------
+    for starting_positions in starting_layouts:
+        for order in update_orders:
+            working = list(starting_positions)
+
+            for round_index in range(int(refinement_rounds)):
+                step_x = initial_dx / (2 ** round_index)
+                step_y = initial_dy / (2 ** round_index)
+
+                for router_index in order:
+                    current_position = working[router_index]
+                    local_candidates = [
+                        (
+                            float(np.clip(current_position[0] + ox * step_x / 2.0, 0.0, width)),
+                            float(np.clip(current_position[1] + oy * step_y / 2.0, 0.0, height)),
+                        )
+                        for ox in range(-2, 3)
+                        for oy in range(-2, 3)
+                    ]
+                    local_candidates.append(current_position)
+
+                    best_position = current_position
+                    best_result = score_layout(working)
+
+                    for candidate in local_candidates:
+                        other_positions = [
+                            working[index]
+                            for index in range(len(working))
+                            if index != router_index
+                        ]
+                        if not valid_position(candidate, other_positions):
+                            continue
+
+                        trial = list(working)
+                        trial[router_index] = candidate
+                        result = score_layout(trial)
+
+                        if is_better(result, best_result):
+                            best_result = result
+                            best_position = candidate
+
+                    working[router_index] = best_position
+
+            final_result = score_layout(working)
+            if is_better(final_result, best_overall_result):
+                best_overall_result = final_result
+                best_overall_positions = list(working)
+
+    if best_overall_positions is None:
+        return None
+
+    before_score, before_coverage, before_minimum = score_layout(original_positions)
+    after_score, after_coverage, after_minimum = score_layout(best_overall_positions)
+
     return {
-        "positions": working,
+        "positions": best_overall_positions,
         "before_score": before_score,
         "after_score": after_score,
         "before_coverage": before_coverage,
@@ -407,6 +512,10 @@ def optimize_router_positions(positions, walls, width, height, frequency_mhz, tx
         "before_minimum": before_minimum,
         "after_minimum": after_minimum,
         "objective": objective,
+        "orders_tested": len(update_orders),
+        "refinement_rounds": int(refinement_rounds),
+        "method": "Greedy placement + multi-order coordinate descent",
+        "evaluations": len(score_cache),
     }
 
 
@@ -883,44 +992,116 @@ with tab_sinr:
 
 with tab_optimizer:
     st.subheader("Automatic router placement")
-    st.write("The optimizer searches a coarse grid and refines promising locations. It excludes candidates whose router center lies directly on a wall and avoids placing routers almost on top of each other.")
-    objective = st.radio("Optimization objective", ["coverage", "SINR"], horizontal=True,
-                         format_func=lambda value: "Maximize coverage" if value == "coverage" else "Maximize average SINR")
-    optimize_channels_too = st.checkbox("Also optimize channel assignments after placement", value=True)
+    st.write(
+        "The optimizer first finds a strong location for one router, then adds "
+        "the remaining routers where they improve the overall network. It "
+        "then refines each router's position while holding the others fixed, "
+        "testing different update orders to reduce dependence on router order."
+    )
+
+    objective = st.radio(
+        "Optimization objective", ["coverage", "SINR"], horizontal=True,
+        format_func=lambda value: "Maximize coverage" if value == "coverage" else "Maximize average SINR",
+        key="optimization_objective",
+    )
+    optimize_channels_too = st.checkbox(
+        "Also optimize channel assignments after placement", value=True,
+        key="optimize_channels_too",
+    )
+
+    settings_col1, settings_col2 = st.columns(2)
+    with settings_col1:
+        resolution_label = st.selectbox(
+            "Candidate grid resolution",
+            ["Fast (7 × 5)", "Balanced (9 × 7)", "Detailed (13 × 9)"],
+            index=1,
+            key="optimizer_resolution",
+        )
+    with settings_col2:
+        refinement_rounds = st.slider(
+            "Coordinate-descent rounds", 1, 4, 2,
+            help="More rounds allow additional refinement but require more evaluations.",
+            key="optimizer_rounds",
+        )
+
+    resolution_options = {
+        "Fast (7 × 5)": (7, 5),
+        "Balanced (9 × 7)": (9, 7),
+        "Detailed (13 × 9)": (13, 9),
+    }
+    candidate_cols, candidate_rows = resolution_options[resolution_label]
+
     if st.button("Optimize router positions and channels", type="primary", key="run_optimizer"):
-        with st.spinner("Searching router positions…"):
+        with st.spinner("Running greedy placement and multi-order refinement…"):
             result = optimize_router_positions(
-                active_positions, st.session_state.wall_segments, room_width, room_height,
-                frequency, transmit_power, path_loss_exponent, threshold, wall_loss_scale,
-                active_channels, noise_floor_dbm, objective,
+                active_positions,
+                st.session_state.wall_segments,
+                room_width,
+                room_height,
+                frequency,
+                transmit_power,
+                path_loss_exponent,
+                threshold,
+                wall_loss_scale,
+                active_channels,
+                noise_floor_dbm,
+                objective=objective,
+                candidate_cols=candidate_cols,
+                candidate_rows=candidate_rows,
+                refinement_rounds=refinement_rounds,
             )
-            result["channels"] = tuple(active_channels)
-            if optimize_channels_too:
-                opt_x = np.linspace(0.0, room_width, 100)
-                opt_y = np.linspace(0.0, room_height, 75)
-                opt_X, opt_Y = np.meshgrid(opt_x, opt_y)
-                opt_powers = compute_router_power_grid(
-                    opt_X, opt_Y, result["positions"], st.session_state.wall_segments,
-                    frequency, transmit_power, path_loss_exponent, wall_loss_scale,
+
+            if result is not None:
+                result["channels"] = tuple(active_channels)
+
+                if optimize_channels_too:
+                    opt_x = np.linspace(0.0, room_width, 100)
+                    opt_y = np.linspace(0.0, room_height, 75)
+                    opt_X, opt_Y = np.meshgrid(opt_x, opt_y)
+                    opt_powers = compute_router_power_grid(
+                        opt_X, opt_Y, result["positions"],
+                        st.session_state.wall_segments, frequency,
+                        transmit_power, path_loss_exponent, wall_loss_scale,
+                    )
+                    opt_channels, opt_sinr_map, opt_mean_sinr = channel_search(
+                        opt_powers, noise_floor_dbm, available_channels
+                    )
+                    result["channels"] = opt_channels
+                    result["optimized_channel_sinr"] = opt_mean_sinr
+
+                st.session_state.optimization_result = result
+            else:
+                st.session_state.optimization_result = None
+                st.warning(
+                    "The optimizer could not find enough valid router locations. "
+                    "Check that the floor plan has sufficient open space and that "
+                    "the requested routers can be separated."
                 )
-                opt_channels, opt_sinr_map, opt_mean_sinr = channel_search(opt_powers, noise_floor_dbm, available_channels)
-                result["channels"] = opt_channels
-                result["optimized_channel_sinr"] = opt_mean_sinr
-        st.session_state.optimization_result = result
+
     result = st.session_state.optimization_result
     if result:
         st.markdown("**Optimization result**")
         result_cols = st.columns(3)
         result_cols[0].metric("Coverage before", f"{result['before_coverage']:.2f}%")
-        result_cols[1].metric("Coverage after", f"{result['after_coverage']:.2f}%",
-                              delta=f"{result['after_coverage'] - result['before_coverage']:+.2f} pp")
-        result_cols[2].metric("Objective score", f"{result['after_score']:.2f}",
-                              delta=f"{result['after_score'] - result['before_score']:+.2f}")
+        result_cols[1].metric(
+            "Coverage after", f"{result['after_coverage']:.2f}%",
+            delta=f"{result['after_coverage'] - result['before_coverage']:+.2f} pp",
+        )
+        result_cols[2].metric(
+            "Objective score", f"{result['after_score']:.2f}",
+            delta=f"{result['after_score'] - result['before_score']:+.2f}",
+        )
+
+        st.write(f"**Method:** {result['method']}")
+        st.write(f"**Update orders tested:** {result['orders_tested']}")
+        st.write(f"**Refinement rounds:** {result['refinement_rounds']}")
+        st.write(f"**Unique layouts evaluated:** {result['evaluations']:,}")
         for i, point in enumerate(result["positions"]):
             st.write(f"Router {i + 1}: **({point[0]:.2f}, {point[1]:.2f}) m**")
         st.write(f"Recommended channels: **{result.get('channels', tuple(active_channels))}**")
         if "optimized_channel_sinr" in result:
             st.write(f"Mean SINR after channel search: **{result['optimized_channel_sinr']:.2f} dB**")
+
         if st.button("Apply optimized layout and channels", type="primary", key="apply_optimized_layout"):
             for i, point in enumerate(result["positions"]):
                 st.session_state.router_positions[i] = tuple(point)
@@ -929,7 +1110,7 @@ with tab_optimizer:
             st.session_state.canvas_version += 1
             st.rerun()
     else:
-        st.info("Run the optimizer to compare the current layout with a searched layout.")
+        st.info("Run the optimizer to compare the current layout with a greedy and refined layout.")
 
 with tab_validation:
     st.subheader("Statistical robustness testing")
