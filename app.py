@@ -6,6 +6,7 @@ from matplotlib.patches import Rectangle
 from streamlit_drawable_canvas import st_canvas
 from PIL import Image
 from io import BytesIO
+import hashlib
 
 # ==========================================
 # PAGE CONFIGURATION
@@ -18,9 +19,10 @@ st.set_page_config(
 )
 
 st.title("Wi-Fi Network Planning Simulator")
+
 st.write(
-    "Position routers manually or drag them around "
-    "the floor plan to explore wireless coverage."
+    "Drag routers or manually enter their coordinates "
+    "to explore wireless coverage."
 )
 
 # ==========================================
@@ -57,8 +59,6 @@ threshold = st.sidebar.slider(
     "Coverage threshold (dBm)", -90, -40, -70
 )
 
-st.sidebar.header("Router Configuration")
-
 router_count = st.sidebar.slider(
     "Number of routers", 1, 3, 2
 )
@@ -79,7 +79,6 @@ canvas_width = int(room_width * scale)
 canvas_height = int(room_height * scale)
 
 marker_size = 28
-
 boundary_margin = marker_size / 2 + 2
 
 # ==========================================
@@ -96,9 +95,7 @@ if "router_positions" not in st.session_state:
 positions = list(st.session_state.router_positions)
 
 while len(positions) < router_count:
-    positions.append(
-        (room_width / 2, room_height / 2)
-    )
+    positions.append((room_width / 2, room_height / 2))
 
 positions = positions[:router_count]
 
@@ -113,14 +110,14 @@ positions = [
 st.session_state.router_positions = positions
 
 # ==========================================
-# MANUAL ROUTER POSITION CONTROLS
+# MANUAL COORDINATE CONTROLS
 # ==========================================
 
 st.sidebar.header("Manual Router Positions")
 
-for i in range(router_count):
+manual_positions = []
 
-    rx, ry = st.session_state.router_positions[i]
+for i, (rx, ry) in enumerate(positions):
 
     st.sidebar.subheader(f"Router {i + 1}")
 
@@ -128,28 +125,29 @@ for i in range(router_count):
 
     with col1:
         new_x = st.number_input(
-            "X position (m)",
+            "X (meters)",
             min_value=0.0,
             max_value=float(room_width),
             value=float(rx),
             step=0.5,
-            key=f"router_x_{i}_{room_width}_{room_height}"
+            key=f"manual_x_{i}_{room_width}_{room_height}"
         )
 
     with col2:
         new_y = st.number_input(
-            "Y position (m)",
+            "Y (meters)",
             min_value=0.0,
             max_value=float(room_height),
             value=float(ry),
             step=0.5,
-            key=f"router_y_{i}_{room_width}_{room_height}"
+            key=f"manual_y_{i}_{room_width}_{room_height}"
         )
 
-    st.session_state.router_positions[i] = (
-        float(new_x),
-        float(new_y)
-    )
+    manual_positions.append((new_x, new_y))
+
+if manual_positions != positions:
+    st.session_state.router_positions = manual_positions
+    st.rerun()
 
 positions = list(st.session_state.router_positions)
 
@@ -192,7 +190,7 @@ coverage = np.mean(
 ) * 100
 
 # ==========================================
-# CREATE FLOOR PLAN BACKGROUND
+# CREATE HEATMAP IMAGE
 # ==========================================
 
 fig, ax = plt.subplots(
@@ -221,7 +219,8 @@ ax.imshow(
 )
 
 ax.contour(
-    X, Y,
+    X,
+    Y,
     combined_signal,
     levels=[threshold],
     colors="black",
@@ -260,7 +259,7 @@ buffer.seek(0)
 background_image = Image.open(buffer).convert("RGB")
 
 # ==========================================
-# CREATE DRAGGABLE ROUTER MARKERS
+# CREATE ROUTER MARKERS
 # ==========================================
 
 router_objects = []
@@ -309,14 +308,29 @@ initial_drawing = {
 }
 
 # ==========================================
+# CREATE UNIQUE CANVAS KEY
+# ==========================================
+
+position_string = str(positions)
+
+canvas_signature = hashlib.md5(
+    position_string.encode()
+).hexdigest()[:10]
+
+canvas_key = (
+    f"canvas_{room_width}_{room_height}_"
+    f"{router_count}_{canvas_signature}"
+)
+
+# ==========================================
 # INTERACTIVE FLOOR PLAN
 # ==========================================
 
 st.header("Interactive Floor Plan")
 
 st.write(
-    "Use the edit toggle to select and drag routers. "
-    "You can also enter exact coordinates in the sidebar."
+    "Select a router using the edit toggle and drag it. "
+    "The heatmap should update after each move."
 )
 
 canvas_result = st_canvas(
@@ -330,11 +344,11 @@ canvas_result = st_canvas(
     width=canvas_width,
     drawing_mode="freedraw",
     initial_drawing=initial_drawing,
-    key=f"router_canvas_{room_width}_{room_height}_{router_count}"
+    key=canvas_key
 )
 
 # ==========================================
-# READ NEW ROUTER POSITIONS
+# PROCESS DRAGGED ROUTER POSITIONS
 # ==========================================
 
 if canvas_result.json_data is not None:
@@ -380,16 +394,11 @@ if canvas_result.json_data is not None:
 
     if len(updated_positions) == router_count:
 
-        old_positions = st.session_state.router_positions
-
         changed = any(
             np.linalg.norm(
                 np.array(new) - np.array(old)
             ) > 0.01
-            for new, old in zip(
-                updated_positions,
-                old_positions
-            )
+            for new, old in zip(updated_positions, positions)
         )
 
         if changed:
@@ -410,17 +419,14 @@ col3.metric("Number of Routers", router_count)
 
 st.subheader("Current Router Positions")
 
-for i, (rx, ry) in enumerate(st.session_state.router_positions):
+for i, (rx, ry) in enumerate(positions):
     st.write(
-        f"Router {i + 1}: X = {rx:.2f} m, Y = {ry:.2f} m"
+        f"Router {i + 1}: "
+        f"X = {rx:.2f} m, Y = {ry:.2f} m"
     )
-
-# ==========================================
-# MODEL LIMITATIONS
-# ==========================================
 
 st.caption(
     "Current model: simplified indoor path-loss model. "
-    "Wall materials, shadowing, and interference "
+    "Walls, materials, shadowing, and interference "
     "will be integrated in later development stages."
 )
