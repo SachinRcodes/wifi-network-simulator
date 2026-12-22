@@ -1,7 +1,8 @@
-from matplotlib.patches import Rectangle
+
 import streamlit as st
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 from streamlit_drawable_canvas import st_canvas
 from PIL import Image
 from io import BytesIO
@@ -17,7 +18,10 @@ st.set_page_config(
 )
 
 st.title("Wi-Fi Network Planning Simulator")
-st.write("Move the routers on the floor plan and see how their positions affect Wi-Fi coverage.")
+st.write(
+    "Position routers manually or drag them around "
+    "the floor plan to explore wireless coverage."
+)
 
 # ==========================================
 # SIDEBAR SETTINGS
@@ -53,9 +57,30 @@ threshold = st.sidebar.slider(
     "Coverage threshold (dBm)", -90, -40, -70
 )
 
+st.sidebar.header("Router Configuration")
+
 router_count = st.sidebar.slider(
     "Number of routers", 1, 3, 2
 )
+
+# ==========================================
+# CANVAS DIMENSIONS
+# ==========================================
+
+max_canvas_width = 800
+max_canvas_height = 600
+
+scale = min(
+    max_canvas_width / room_width,
+    max_canvas_height / room_height
+)
+
+canvas_width = int(room_width * scale)
+canvas_height = int(room_height * scale)
+
+marker_size = 28
+
+boundary_margin = marker_size / 2 + 2
 
 # ==========================================
 # ROUTER POSITION STATE
@@ -68,31 +93,65 @@ if "router_positions" not in st.session_state:
         (room_width / 2, room_height / 2)
     ]
 
-positions = st.session_state.router_positions
+positions = list(st.session_state.router_positions)
 
-# Add or remove positions when router count changes
 while len(positions) < router_count:
-    positions.append((room_width / 2, room_height / 2))
+    positions.append(
+        (room_width / 2, room_height / 2)
+    )
 
 positions = positions[:router_count]
 
-# Keep routers inside the building if dimensions change
 positions = [
     (
-        float(np.clip(x, 0, room_width)),
-        float(np.clip(y, 0, room_height))
+        float(np.clip(rx, 0, room_width)),
+        float(np.clip(ry, 0, room_height))
     )
-    for x, y in positions
+    for rx, ry in positions
 ]
 
 st.session_state.router_positions = positions
 
 # ==========================================
-# CANVAS DIMENSIONS
+# MANUAL ROUTER POSITION CONTROLS
 # ==========================================
 
-canvas_width = 800
-canvas_height = int(canvas_width * room_height / room_width)
+st.sidebar.header("Manual Router Positions")
+
+for i in range(router_count):
+
+    rx, ry = st.session_state.router_positions[i]
+
+    st.sidebar.subheader(f"Router {i + 1}")
+
+    col1, col2 = st.sidebar.columns(2)
+
+    with col1:
+        new_x = st.number_input(
+            "X position (m)",
+            min_value=0.0,
+            max_value=float(room_width),
+            value=float(rx),
+            step=0.5,
+            key=f"router_x_{i}_{room_width}_{room_height}"
+        )
+
+    with col2:
+        new_y = st.number_input(
+            "Y position (m)",
+            min_value=0.0,
+            max_value=float(room_height),
+            value=float(ry),
+            step=0.5,
+            key=f"router_y_{i}_{room_width}_{room_height}"
+        )
+
+    st.session_state.router_positions[i] = (
+        float(new_x),
+        float(new_y)
+    )
+
+positions = list(st.session_state.router_positions)
 
 # ==========================================
 # SIGNAL CALCULATION
@@ -123,23 +182,32 @@ for rx, ry in positions:
     )
 
     received_power = transmit_power - path_loss
+
     router_signals.append(received_power)
 
 combined_signal = np.maximum.reduce(router_signals)
 
-coverage = np.mean(combined_signal >= threshold) * 100
+coverage = np.mean(
+    combined_signal >= threshold
+) * 100
 
 # ==========================================
 # CREATE FLOOR PLAN BACKGROUND
 # ==========================================
 
 fig, ax = plt.subplots(
-    figsize=(8, 8 * room_height / room_width),
+    figsize=(
+        canvas_width / 100,
+        canvas_height / 100
+    ),
     dpi=100
 )
 
 fig.subplots_adjust(
-    left=0, right=1, top=1, bottom=0
+    left=0,
+    right=1,
+    top=1,
+    bottom=0
 )
 
 ax.imshow(
@@ -160,7 +228,6 @@ ax.contour(
     linewidths=1.5
 )
 
-# Building boundary outline, slightly inset from canvas edges
 ax.add_patch(
     Rectangle(
         (0.05, 0.05),
@@ -178,23 +245,47 @@ ax.set_ylim(0, room_height)
 ax.axis("off")
 
 buffer = BytesIO()
-fig.savefig(buffer, format="png", dpi=100, pad_inches=0)
+
+fig.savefig(
+    buffer,
+    format="png",
+    dpi=100,
+    pad_inches=0
+)
+
 plt.close(fig)
 
 buffer.seek(0)
+
 background_image = Image.open(buffer).convert("RGB")
 
 # ==========================================
 # CREATE DRAGGABLE ROUTER MARKERS
 # ==========================================
 
-marker_size = 28
 router_objects = []
 
-for i, (rx, ry) in enumerate(positions):
+for rx, ry in positions:
 
     center_x = rx / room_width * canvas_width
-    center_y = (room_height - ry) / room_height * canvas_height
+
+    center_y = (
+        (room_height - ry)
+        / room_height
+        * canvas_height
+    )
+
+    center_x = np.clip(
+        center_x,
+        boundary_margin,
+        canvas_width - boundary_margin
+    )
+
+    center_y = np.clip(
+        center_y,
+        boundary_margin,
+        canvas_height - boundary_margin
+    )
 
     router_objects.append({
         "type": "Rect",
@@ -224,8 +315,8 @@ initial_drawing = {
 st.header("Interactive Floor Plan")
 
 st.write(
-    "Use the canvas toolbar's edit toggle, select a blue router, "
-    "and drag it to a new location."
+    "Use the edit toggle to select and drag routers. "
+    "You can also enter exact coordinates in the sidebar."
 )
 
 canvas_result = st_canvas(
@@ -239,7 +330,7 @@ canvas_result = st_canvas(
     width=canvas_width,
     drawing_mode="freedraw",
     initial_drawing=initial_drawing,
-    key=f"router_canvas_{room_width}_{room_height}"
+    key=f"router_canvas_{room_width}_{room_height}_{router_count}"
 )
 
 # ==========================================
@@ -254,7 +345,7 @@ if canvas_result.json_data is not None:
 
     for obj in objects:
 
-        if obj.get("type") != "Rect":
+        if obj.get("type", "").lower() != "rect":
             continue
 
         center_x = (
@@ -267,23 +358,38 @@ if canvas_result.json_data is not None:
             + obj["height"] * obj.get("scaleY", 1) / 2
         )
 
+        center_x = np.clip(
+            center_x,
+            boundary_margin,
+            canvas_width - boundary_margin
+        )
+
+        center_y = np.clip(
+            center_y,
+            boundary_margin,
+            canvas_height - boundary_margin
+        )
+
         rx = center_x / canvas_width * room_width
+
         ry = room_height - (
             center_y / canvas_height * room_height
         )
 
-        rx = float(np.clip(rx, 0, room_width))
-        ry = float(np.clip(ry, 0, room_height))
-
-        updated_positions.append((rx, ry))
+        updated_positions.append((float(rx), float(ry)))
 
     if len(updated_positions) == router_count:
 
         old_positions = st.session_state.router_positions
 
         changed = any(
-            np.linalg.norm(np.array(new) - np.array(old)) > 0.01
-            for new, old in zip(updated_positions, old_positions)
+            np.linalg.norm(
+                np.array(new) - np.array(old)
+            ) > 0.01
+            for new, old in zip(
+                updated_positions,
+                old_positions
+            )
         )
 
         if changed:
@@ -302,15 +408,19 @@ col1.metric("Coverage", f"{coverage:.2f}%")
 col2.metric("Uncovered Area", f"{100 - coverage:.2f}%")
 col3.metric("Number of Routers", router_count)
 
-st.subheader("Router Positions")
+st.subheader("Current Router Positions")
 
 for i, (rx, ry) in enumerate(st.session_state.router_positions):
     st.write(
         f"Router {i + 1}: X = {rx:.2f} m, Y = {ry:.2f} m"
     )
 
+# ==========================================
+# MODEL LIMITATIONS
+# ==========================================
+
 st.caption(
     "Current model: simplified indoor path-loss model. "
-    "Walls, material attenuation, shadowing, and interference "
-    "will be integrated in later steps."
+    "Wall materials, shadowing, and interference "
+    "will be integrated in later development stages."
 )
