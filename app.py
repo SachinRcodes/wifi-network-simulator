@@ -1,4 +1,4 @@
-
+from matplotlib.patches import Rectangle
 import streamlit as st
 import numpy as np
 import matplotlib.pyplot as plt
@@ -158,6 +158,19 @@ ax.contour(
     levels=[threshold],
     colors="black",
     linewidths=1.5
+)
+
+# Building boundary outline, slightly inset from canvas edges
+ax.add_patch(
+    Rectangle(
+        (0.05, 0.05),
+        room_width - 0.1,
+        room_height - 0.1,
+        linewidth=2.5,
+        edgecolor="black",
+        facecolor="none",
+        zorder=10
+    )
 )
 
 ax.set_xlim(0, room_width)
