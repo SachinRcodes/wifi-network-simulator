@@ -418,7 +418,7 @@ canvas_result = st_canvas(
     height=canvas_height,
     width=canvas_width,
 
-    drawing_mode="transform",
+    drawing_mode="rect",
 
     initial_drawing=initial_drawing,
 
