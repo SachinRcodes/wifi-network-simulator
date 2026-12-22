@@ -17,7 +17,11 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+if "walls" not in st.session_state:
+    st.session_state.walls = []
 
+if "selected_wall_index" not in st.session_state:
+    st.session_state.selected_wall_index = None
 st.markdown(
     """
     <style>
