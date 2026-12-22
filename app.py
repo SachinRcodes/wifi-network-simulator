@@ -194,12 +194,18 @@ for existing_wall in st.session_state.wall_segments:
     clamped_walls.append(wall)
 st.session_state.wall_segments = clamped_walls
 
-if not st.session_state.wall_segments:
+if not st.session_state.walls:
     st.session_state.selected_wall_index = None
-elif st.session_state.selected_wall_index is not None:
-    st.session_state.selected_wall_index = int(
-        np.clip(st.session_state.selected_wall_index, 0, len(st.session_state.wall_segments) - 1)
-    )
+
+else:
+    try:
+        selected_index = int(st.session_state.selected_wall_index)
+        if 0 <= selected_index < len(st.session_state.walls):
+            st.session_state.selected_wall_index = selected_index
+        else:
+            st.session_state.selected_wall_index = None
+    except (TypeError, ValueError):
+        st.session_state.selected_wall_index = None
 
 # ============================================================
 # SIDEBAR: MANUAL ROUTER POSITIONS
