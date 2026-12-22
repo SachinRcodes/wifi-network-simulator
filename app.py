@@ -6,7 +6,6 @@ from matplotlib.patches import Rectangle
 from streamlit_drawable_canvas import st_canvas
 from PIL import Image
 from io import BytesIO
-import hashlib
 
 # ==========================================
 # PAGE CONFIGURATION
@@ -19,11 +18,7 @@ st.set_page_config(
 )
 
 st.title("Wi-Fi Network Planning Simulator")
-
-st.write(
-    "Drag routers or manually enter their coordinates "
-    "to explore wireless coverage."
-)
+st.write("Drag routers or enter their coordinates manually.")
 
 # ==========================================
 # SIDEBAR SETTINGS
@@ -67,22 +62,22 @@ router_count = st.sidebar.slider(
 # CANVAS DIMENSIONS
 # ==========================================
 
-max_canvas_width = 800
-max_canvas_height = 600
+max_width = 800
+max_height = 600
 
 scale = min(
-    max_canvas_width / room_width,
-    max_canvas_height / room_height
+    max_width / room_width,
+    max_height / room_height
 )
 
 canvas_width = int(room_width * scale)
 canvas_height = int(room_height * scale)
 
 marker_size = 28
-boundary_margin = marker_size / 2 + 2
+margin = marker_size / 2 + 2
 
 # ==========================================
-# ROUTER POSITION STATE
+# SESSION STATE
 # ==========================================
 
 if "router_positions" not in st.session_state:
@@ -91,6 +86,9 @@ if "router_positions" not in st.session_state:
         (2 * room_width / 3, room_height / 2),
         (room_width / 2, room_height / 2)
     ]
+
+if "canvas_version" not in st.session_state:
+    st.session_state.canvas_version = 0
 
 positions = list(st.session_state.router_positions)
 
@@ -121,6 +119,16 @@ for i, (rx, ry) in enumerate(positions):
 
     st.sidebar.subheader(f"Router {i + 1}")
 
+    x_key = f"manual_x_{i}_{room_width}_{room_height}_{st.session_state.canvas_version}"
+    y_key = f"manual_y_{i}_{room_width}_{room_height}_{st.session_state.canvas_version}"
+
+    # Initialize controls from the current router positions
+    if x_key not in st.session_state:
+        st.session_state[x_key] = rx
+
+    if y_key not in st.session_state:
+        st.session_state[y_key] = ry
+
     col1, col2 = st.sidebar.columns(2)
 
     with col1:
@@ -128,9 +136,8 @@ for i, (rx, ry) in enumerate(positions):
             "X (meters)",
             min_value=0.0,
             max_value=float(room_width),
-            value=float(rx),
             step=0.5,
-            key=f"manual_x_{i}_{room_width}_{room_height}"
+            key=x_key
         )
 
     with col2:
@@ -138,15 +145,19 @@ for i, (rx, ry) in enumerate(positions):
             "Y (meters)",
             min_value=0.0,
             max_value=float(room_height),
-            value=float(ry),
             step=0.5,
-            key=f"manual_y_{i}_{room_width}_{room_height}"
+            key=y_key
         )
 
     manual_positions.append((new_x, new_y))
 
-if manual_positions != positions:
+# Apply manual changes
+if any(
+    np.linalg.norm(np.array(new) - np.array(old)) > 0.001
+    for new, old in zip(manual_positions, positions)
+):
     st.session_state.router_positions = manual_positions
+    st.session_state.canvas_version += 1
     st.rerun()
 
 positions = list(st.session_state.router_positions)
@@ -190,7 +201,7 @@ coverage = np.mean(
 ) * 100
 
 # ==========================================
-# CREATE HEATMAP IMAGE
+# GENERATE HEATMAP IMAGE
 # ==========================================
 
 fig, ax = plt.subplots(
@@ -259,7 +270,7 @@ buffer.seek(0)
 background_image = Image.open(buffer).convert("RGB")
 
 # ==========================================
-# CREATE ROUTER MARKERS
+# CREATE ROUTER OBJECTS
 # ==========================================
 
 router_objects = []
@@ -269,21 +280,19 @@ for rx, ry in positions:
     center_x = rx / room_width * canvas_width
 
     center_y = (
-        (room_height - ry)
-        / room_height
-        * canvas_height
-    )
+        room_height - ry
+    ) / room_height * canvas_height
 
     center_x = np.clip(
         center_x,
-        boundary_margin,
-        canvas_width - boundary_margin
+        margin,
+        canvas_width - margin
     )
 
     center_y = np.clip(
         center_y,
-        boundary_margin,
-        canvas_height - boundary_margin
+        margin,
+        canvas_height - margin
     )
 
     router_objects.append({
@@ -308,29 +317,14 @@ initial_drawing = {
 }
 
 # ==========================================
-# CREATE UNIQUE CANVAS KEY
-# ==========================================
-
-position_string = str(positions)
-
-canvas_signature = hashlib.md5(
-    position_string.encode()
-).hexdigest()[:10]
-
-canvas_key = (
-    f"canvas_{room_width}_{room_height}_"
-    f"{router_count}_{canvas_signature}"
-)
-
-# ==========================================
 # INTERACTIVE FLOOR PLAN
 # ==========================================
 
 st.header("Interactive Floor Plan")
 
 st.write(
-    "Select a router using the edit toggle and drag it. "
-    "The heatmap should update after each move."
+    "Select the edit toggle, click a blue router, "
+    "and drag it to a new position."
 )
 
 canvas_result = st_canvas(
@@ -344,11 +338,15 @@ canvas_result = st_canvas(
     width=canvas_width,
     drawing_mode="freedraw",
     initial_drawing=initial_drawing,
-    key=canvas_key
+    key=(
+        f"router_canvas_{room_width}_"
+        f"{room_height}_{router_count}_"
+        f"{st.session_state.canvas_version}"
+    )
 )
 
 # ==========================================
-# PROCESS DRAGGED ROUTER POSITIONS
+# READ DRAGGED ROUTER POSITIONS
 # ==========================================
 
 if canvas_result.json_data is not None:
@@ -372,16 +370,17 @@ if canvas_result.json_data is not None:
             + obj["height"] * obj.get("scaleY", 1) / 2
         )
 
+        # Keep the entire router inside the building
         center_x = np.clip(
             center_x,
-            boundary_margin,
-            canvas_width - boundary_margin
+            margin,
+            canvas_width - margin
         )
 
         center_y = np.clip(
             center_y,
-            boundary_margin,
-            canvas_height - boundary_margin
+            margin,
+            canvas_height - margin
         )
 
         rx = center_x / canvas_width * room_width
@@ -402,7 +401,12 @@ if canvas_result.json_data is not None:
         )
 
         if changed:
+
             st.session_state.router_positions = updated_positions
+
+            # Rebuild the canvas with the new heatmap
+            st.session_state.canvas_version += 1
+
             st.rerun()
 
 # ==========================================
@@ -417,7 +421,7 @@ col1.metric("Coverage", f"{coverage:.2f}%")
 col2.metric("Uncovered Area", f"{100 - coverage:.2f}%")
 col3.metric("Number of Routers", router_count)
 
-st.subheader("Current Router Positions")
+st.subheader("Router Positions")
 
 for i, (rx, ry) in enumerate(positions):
     st.write(
