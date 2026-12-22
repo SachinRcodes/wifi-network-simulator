@@ -17,11 +17,7 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
-if "walls" not in st.session_state:
-    st.session_state.walls = []
 
-if "selected_wall_index" not in st.session_state:
-    st.session_state.selected_wall_index = None
 st.markdown(
     """
     <style>
@@ -198,16 +194,17 @@ for existing_wall in st.session_state.wall_segments:
     clamped_walls.append(wall)
 st.session_state.wall_segments = clamped_walls
 
-if not st.session_state.walls:
+if not st.session_state.wall_segments:
     st.session_state.selected_wall_index = None
-
 else:
     try:
         selected_index = int(st.session_state.selected_wall_index)
-        if 0 <= selected_index < len(st.session_state.walls):
+
+        if 0 <= selected_index < len(st.session_state.wall_segments):
             st.session_state.selected_wall_index = selected_index
         else:
             st.session_state.selected_wall_index = None
+
     except (TypeError, ValueError):
         st.session_state.selected_wall_index = None
 
