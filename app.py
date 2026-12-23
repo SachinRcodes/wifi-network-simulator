@@ -3,7 +3,12 @@ from __future__ import annotations
 import base64
 import csv
 import itertools
+import json
+from datetime import datetime, timezone
 from io import BytesIO, StringIO
+
+import pandas as pd
+from PIL import Image
 
 import matplotlib
 matplotlib.use("Agg")
@@ -175,6 +180,87 @@ def reference_path_loss_db(frequency_mhz):
     return 20.0 * np.log10(float(frequency_mhz)) - 27.55
 
 
+# Two-sided 95% Student-t critical values for df=4..49. Linear interpolation
+# handles trial counts between tabulated degrees of freedom.
+_T975_VALUES = np.asarray([
+    2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179,
+    2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080,
+    2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+    2.040, 2.037, 2.035, 2.032, 2.030, 2.028, 2.026, 2.024, 2.023,
+    2.021, 2.020, 2.018, 2.017, 2.015, 2.014, 2.013, 2.012, 2.011,
+    2.010,
+], dtype=float)
+
+
+def summarize_trials(values):
+    """Return descriptive statistics and a two-sided 95% t confidence interval."""
+    arr = np.asarray(values, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return {"n": 0, "mean": np.nan, "median": np.nan, "sd": np.nan,
+                "p5": np.nan, "p95": np.nan, "minimum": np.nan, "maximum": np.nan,
+                "ci_low": np.nan, "ci_high": np.nan}
+    mean_value = float(np.mean(arr))
+    if arr.size < 2:
+        sd_value = 0.0
+        margin = 0.0
+    else:
+        sd_value = float(np.std(arr, ddof=1))
+        df = int(arr.size - 1)
+        critical = float(np.interp(df, np.arange(4, 50), _T975_VALUES)) if df >= 4 else {
+            1: 12.706, 2: 4.303, 3: 3.182
+        }[df]
+        margin = critical * sd_value / np.sqrt(arr.size)
+    return {
+        "n": int(arr.size),
+        "mean": mean_value,
+        "median": float(np.median(arr)),
+        "sd": sd_value,
+        "p5": float(np.percentile(arr, 5)),
+        "p95": float(np.percentile(arr, 95)),
+        "minimum": float(np.min(arr)),
+        "maximum": float(np.max(arr)),
+        "ci_low": mean_value - margin,
+        "ci_high": mean_value + margin,
+    }
+
+
+def compute_itu_p1238_power_grid(X, Y, positions, frequency_mhz, transmit_power_dbm,
+                                  environment="Office LoS"):
+    """ITU-R P.1238-13 site-general office median path-loss reference.
+
+    This empirical comparator accounts statistically for typical same-floor
+    indoor effects. Explicit floor-plan wall attenuation is therefore NOT added.
+    Distances are 2-D because the app assumes same-floor, equal-height endpoints.
+    Values are only used within the published office model distance ranges.
+    """
+    coefficients = {
+        "Office LoS": {"alpha": 1.47, "beta": 34.17, "gamma": 2.08, "min_distance": 2.0, "max_distance": 27.0, "sigma": 3.68},
+        "Office NLoS": {"alpha": 2.39, "beta": 30.13, "gamma": 2.40, "min_distance": 4.0, "max_distance": 30.0, "sigma": 5.01},
+    }
+    if environment not in coefficients:
+        raise ValueError(f"Unsupported ITU-R P.1238 environment: {environment}")
+    coeff = coefficients[environment]
+    frequency_ghz = float(frequency_mhz) / 1000.0
+    grids = []
+    valid_masks = []
+    for rx, ry in positions:
+        distance = np.sqrt((X - rx) ** 2 + (Y - ry) ** 2)
+        # Clamp only below the published minimum distance. Points beyond the
+        # published maximum are marked out-of-domain rather than extrapolated.
+        in_range = distance <= coeff["max_distance"]
+        distance = np.maximum(distance, coeff["min_distance"])
+        path_loss = (
+            10.0 * coeff["alpha"] * np.log10(distance)
+            + coeff["beta"]
+            + 10.0 * coeff["gamma"] * np.log10(frequency_ghz)
+        )
+        grids.append(np.where(in_range, float(transmit_power_dbm) - path_loss, -1.0e6))
+        valid_masks.append(in_range)
+    combined_valid_mask = np.logical_or.reduce(valid_masks)
+    return grids, coeff["sigma"], (coeff["min_distance"], coeff["max_distance"]), combined_valid_mask
+
+
 def _gaussian_filter_1d(field, sigma_cells, axis):
     """Apply one axis of a Gaussian filter using NumPy only (no SciPy dependency)."""
     sigma = float(sigma_cells)
@@ -251,7 +337,8 @@ def calculate_noise_floor_dbm(bandwidth_mhz=20.0, noise_figure_db=7.0, temperatu
 
 def compute_router_power_grid(X, Y, positions, walls, frequency_mhz, transmit_power_dbm,
                               path_loss_exponent, wall_loss_scale=1.0,
-                              shadowing_db=None, return_crossings=False):
+                              shadowing_db=None, return_crossings=False,
+                              wall_loss_override_db=None):
     """Return one received-power grid per router, including wall losses."""
     reference_loss = reference_path_loss_db(frequency_mhz)
     powers = []
@@ -286,12 +373,16 @@ def compute_router_power_grid(X, Y, positions, walls, frequency_mhz, transmit_po
                 open_end = wall["door_center"] + half_fraction
                 intersects &= ~((u >= open_start) & (u <= open_end))
 
-            material = MATERIALS[wall["material"]]
-            wall_loss = (
-                material["loss_db_per_reference_thickness"]
-                * wall["thickness"] / material["reference_thickness_m"]
-                * float(wall_loss_scale)
-            )
+            if wall_loss_override_db is None:
+                material = MATERIALS[wall["material"]]
+                wall_loss = (
+                    material["loss_db_per_reference_thickness"]
+                    * wall["thickness"] / material["reference_thickness_m"]
+                    * float(wall_loss_scale)
+                )
+            else:
+                # Used only for the assignment's controlled fixed-loss experiment.
+                wall_loss = float(wall_loss_override_db)
             total_wall_loss += np.where(intersects, wall_loss, 0.0)
             crossings += intersects.astype(np.int16)
 
@@ -362,7 +453,7 @@ def summarize_signal(signal_grid, threshold_dbm, X, Y, crossing_grids=None):
 
 
 def make_floorplan_image(signal_grid, X, Y, walls, room_width, room_height,
-                         threshold_dbm, selected_wall_index=None):
+                         threshold_dbm, selected_wall_index=None, floorplan_image=None):
     max_width, max_height = 800, 600
     scale = min(max_width / room_width, max_height / room_height)
     canvas_width = max(1, int(room_width * scale))
@@ -371,9 +462,15 @@ def make_floorplan_image(signal_grid, X, Y, walls, room_width, room_height,
 
     fig = plt.figure(figsize=(canvas_width / 100, canvas_height / 100), dpi=100)
     ax = fig.add_axes([plot_left, plot_bottom, plot_right - plot_left, plot_top - plot_bottom])
+    if floorplan_image is not None:
+        ax.imshow(
+            floorplan_image, extent=[0, room_width, 0, room_height],
+            origin="upper", aspect="auto", alpha=0.42, zorder=0,
+        )
     ax.imshow(
         signal_grid, extent=[0, room_width, 0, room_height], origin="lower",
         cmap="RdYlGn", vmin=-100, vmax=-30, aspect="auto",
+        alpha=0.72 if floorplan_image is not None else 1.0, zorder=1,
     )
     if np.nanmin(signal_grid) <= threshold_dbm <= np.nanmax(signal_grid):
         ax.contour(X, Y, signal_grid, levels=[threshold_dbm], colors="black", linewidths=1.3)
@@ -434,13 +531,14 @@ def channel_search(power_grids, noise_floor_dbm, channel_pool):
 
 def evaluate_layout(positions, walls, width, height, frequency_mhz, tx_dbm, exponent,
                     threshold_dbm, wall_loss_scale, channels, noise_floor_dbm,
-                    grid_x=80, grid_y=60, objective="coverage"):
+                    grid_x=80, grid_y=60, objective="coverage", shadowing_db=None):
     """Evaluate a router layout on a consistent grid."""
     gx = np.linspace(0.0, width, grid_x)
     gy = np.linspace(0.0, height, grid_y)
     Xg, Yg = np.meshgrid(gx, gy)
     powers = compute_router_power_grid(
-        Xg, Yg, positions, walls, frequency_mhz, tx_dbm, exponent, wall_loss_scale
+        Xg, Yg, positions, walls, frequency_mhz, tx_dbm, exponent, wall_loss_scale,
+        shadowing_db=shadowing_db,
     )
     signal = combine_signal_strength(powers)
     coverage = coverage_percentage(signal, threshold_dbm)
@@ -458,7 +556,7 @@ def optimize_router_positions(
     positions, walls, width, height, frequency_mhz, tx_dbm,
     exponent, threshold_dbm, wall_loss_scale, channels,
     noise_floor_dbm, objective="coverage", candidate_cols=9,
-    candidate_rows=7, refinement_rounds=2,
+    candidate_rows=7, refinement_rounds=2, shadowing_scenarios=None,
 ):
     """Greedy placement followed by multi-order coordinate descent.
 
@@ -483,22 +581,60 @@ def optimize_router_positions(
     # Cache repeated layout evaluations. Coordinate-descent orders can
     # revisit identical layouts, so this avoids unnecessary model runs.
     score_cache = {}
+    scenario_result_cache = {}
 
     def score_layout(layout):
         cache_key = tuple((round(p[0], 5), round(p[1], 5)) for p in layout)
         if cache_key not in score_cache:
-            score_cache[cache_key] = evaluate_layout(
-                layout, walls, width, height, frequency_mhz, tx_dbm,
-                exponent, threshold_dbm, wall_loss_scale, channels,
-                noise_floor_dbm, grid_x=70, grid_y=52,
-                objective=objective,
-            )
+            if shadowing_scenarios:
+                scenario_results = [
+                    evaluate_layout(
+                        layout, walls, width, height, frequency_mhz, tx_dbm,
+                        exponent, threshold_dbm, wall_loss_scale, channels,
+                        noise_floor_dbm, grid_x=70, grid_y=52,
+                        objective=objective, shadowing_db=scenario,
+                    )
+                    for scenario in shadowing_scenarios
+                ]
+                scenario_result_cache[cache_key] = scenario_results
+                mean_metrics = tuple(
+                    float(np.mean([result[index] for result in scenario_results]))
+                    for index in range(3)
+                )
+                if objective == "SINR":
+                    lower_tail_metric = float(np.percentile([result[0] for result in scenario_results], 5))
+                else:
+                    lower_tail_metric = float(np.percentile([result[1] for result in scenario_results], 5))
+                score_cache[cache_key] = mean_metrics + (lower_tail_metric,)
+            else:
+                score_cache[cache_key] = evaluate_layout(
+                    layout, walls, width, height, frequency_mhz, tx_dbm,
+                    exponent, threshold_dbm, wall_loss_scale, channels,
+                    noise_floor_dbm, grid_x=70, grid_y=52,
+                    objective=objective,
+                )
         return score_cache[cache_key]
 
+    def lower_tail_coverage(layout):
+        cache_key = tuple((round(p[0], 5), round(p[1], 5)) for p in layout)
+        score_layout(layout)
+        if cache_key in scenario_result_cache:
+            values = [result[1] for result in scenario_result_cache[cache_key]]
+            return float(np.percentile(values, 5))
+        return float(score_cache[cache_key][1])
+
     def score_key(result):
-        primary, coverage_value, minimum_value = result
+        primary, coverage_value, minimum_value = result[:3]
         if objective == "SINR":
+            # Mean SINR first; in robust mode, prefer a stronger lower-tail
+            # scenario before using coverage and mean minimum SINR as ties.
+            if len(result) > 3:
+                return primary, result[3], coverage_value, minimum_value
             return primary, coverage_value, minimum_value
+        # Mean coverage first, then the 5th-percentile trial coverage in
+        # robust mode, then mean 5th-percentile RSSI as the tie-breaker.
+        if len(result) > 3:
+            return primary, result[3], minimum_value
         return coverage_value, minimum_value
 
     def is_better(candidate_result, current_result):
@@ -618,8 +754,8 @@ def optimize_router_positions(
     if best_overall_positions is None:
         return None
 
-    before_score, before_coverage, before_minimum = score_layout(original_positions)
-    after_score, after_coverage, after_minimum = score_layout(best_overall_positions)
+    before_score, before_coverage, before_minimum = score_layout(original_positions)[:3]
+    after_score, after_coverage, after_minimum = score_layout(best_overall_positions)[:3]
 
     return {
         "positions": best_overall_positions,
@@ -629,10 +765,14 @@ def optimize_router_positions(
         "after_coverage": after_coverage,
         "before_minimum": before_minimum,
         "after_minimum": after_minimum,
+        "before_coverage_p5": lower_tail_coverage(original_positions),
+        "after_coverage_p5": lower_tail_coverage(best_overall_positions),
+        "robust_shadowing": bool(shadowing_scenarios),
+        "shadowing_scenarios": len(shadowing_scenarios) if shadowing_scenarios else 0,
         "objective": objective,
         "orders_tested": len(update_orders),
         "refinement_rounds": int(refinement_rounds),
-        "method": "Greedy placement + multi-order coordinate descent",
+        "method": "Greedy placement + multi-order coordinate descent" + (" + multi-scenario shadowing" if shadowing_scenarios else ""),
         "evaluations": len(score_cache),
     }
 
@@ -678,9 +818,49 @@ def run_monte_carlo(positions, walls, width, height, frequency_mhz, tx_dbm,
     }
 
 
+def evaluate_experiment_metrics(X, Y, positions, walls, frequency_mhz, tx_dbm,
+                                exponent, threshold_dbm, wall_loss_scale, channels,
+                                noise_floor_dbm, wall_loss_override_db=None):
+    """Evaluate coverage and SINR for controlled assignment experiments."""
+    powers = compute_router_power_grid(
+        X, Y, positions, walls, frequency_mhz, tx_dbm, exponent, wall_loss_scale,
+        wall_loss_override_db=wall_loss_override_db,
+    )
+    signal = combine_signal_strength(powers)
+    sinr = calculate_sinr(powers, channels[:len(positions)], noise_floor_dbm)
+    return {
+        "coverage": coverage_percentage(signal, threshold_dbm),
+        "mean_sinr": float(np.mean(sinr)),
+        "minimum_sinr": float(np.min(sinr)),
+        "mean_signal": float(np.mean(signal)),
+    }
+
+
 # ============================================================
-# SESSION STATE
+# SESSION STATE AND ANALYSIS-CACHE MANAGEMENT
 # ============================================================
+ANALYSIS_RESULT_KEYS = (
+    "optimization_result",
+    "validation_result",
+    "frequency_result",
+    "best_channel_result",
+    "required_experiments_result",
+    "required_experiments_signature",
+    "measurement_validation_result",
+    "itu_p1238_result",
+    "wall_sensitivity_result",
+    "thickness_model_result",
+    "pathloss_sensitivity_result",
+    "building_size_benchmark",
+)
+
+
+def clear_analysis_results():
+    """Remove all analysis outputs so results from an old layout cannot be misread."""
+    for result_key in ANALYSIS_RESULT_KEYS:
+        st.session_state.pop(result_key, None)
+
+
 if "wall_segments" not in st.session_state:
     st.session_state.wall_segments = []
 if "router_positions" not in st.session_state:
@@ -699,6 +879,10 @@ if "validation_result" not in st.session_state:
     st.session_state.validation_result = None
 if "frequency_result" not in st.session_state:
     st.session_state.frequency_result = None
+if "required_experiments_result" not in st.session_state:
+    st.session_state.required_experiments_result = None
+if "measurement_validation_result" not in st.session_state:
+    st.session_state.measurement_validation_result = None
 if "room_width_setting" not in st.session_state:
     st.session_state.room_width_setting = 20.0
 if "room_height_setting" not in st.session_state:
@@ -734,15 +918,24 @@ with st.sidebar:
             st.session_state.channel_assignments = [1, 6, 11]
             st.session_state.selected_wall_index = None
             st.session_state.canvas_version += 1
-            st.session_state.optimization_result = None
-            st.session_state.validation_result = None
-            st.session_state.frequency_result = None
-            for result_key in (
-                "best_channel_result", "wall_sensitivity_result", "thickness_model_result",
-                "pathloss_sensitivity_result", "building_size_benchmark",
+            clear_analysis_results()
+            # These selectors depend on the wall/router counts in the loaded layout.
+            # Clear their old indices before the widgets are created again below.
+            for widget_key in (
+                "required_exp_remove_wall",
+                "required_exp_door_wall",
+                "required_exp_router",
             ):
-                st.session_state.pop(result_key, None)
+                st.session_state.pop(widget_key, None)
             st.rerun()
+
+    with st.expander("Optional uploaded floor-plan image", expanded=False):
+        uploaded_floorplan = st.file_uploader(
+            "Upload a floor plan image", type=["png", "jpg", "jpeg"],
+            key="uploaded_floorplan_image",
+            help="The image is stretched to the current room dimensions and shown beneath the heatmap. Set the room dimensions to match the plan and trace walls manually.",
+        )
+        st.caption("This is a visual underlay, not automatic blueprint recognition or scale calibration. The file is uploaded to the Streamlit app session, but this code does not send it to a separate image-recognition service.")
 
     with st.expander("Building dimensions", expanded=True):
         room_width = st.slider(
@@ -767,7 +960,15 @@ with st.sidebar:
                                     help="Scales every material's illustrative wall loss.")
 
     with st.expander("Noise and interference", expanded=False):
-        bandwidth_mhz = st.selectbox("Channel bandwidth (MHz)", [20, 40, 80], index=0)
+        bandwidth_options = [20] if int(frequency) == 2400 else [20, 40, 80]
+        bandwidth_mhz = st.selectbox(
+            "Channel bandwidth (MHz)", bandwidth_options, index=0,
+            help="The simplified 2.4 GHz channel plan is restricted to 20 MHz. The 5 GHz model permits 20, 40, or 80 MHz.",
+        )
+        if int(frequency) == 2400:
+            st.caption("2.4 GHz is limited to 20 MHz in this model to avoid assuming unrealistic wide-channel reuse.")
+        else:
+            st.caption("The 5 GHz channel numbers are representative non-overlapping channel groups in this simplified model, not a full regulatory channel planner.")
         noise_figure_db = st.slider("Receiver noise figure (dB)", 0.0, 15.0, 7.0, 0.5)
         temperature_k = st.slider("Temperature (K)", 250, 330, 290, 5)
 
@@ -799,6 +1000,19 @@ with st.sidebar:
         live_shadowing_sd = st.slider("Live shadowing standard deviation (dB)", 0.0, 10.0, 4.0, 0.5)
         live_shadowing_seed = st.number_input("Live shadowing seed", min_value=0, max_value=999999,
                                                value=42, step=1)
+
+floorplan_underlay = None
+if uploaded_floorplan is not None:
+    try:
+        if int(getattr(uploaded_floorplan, "size", 0)) > 10 * 1024 * 1024:
+            raise ValueError("Please use a floor-plan image smaller than 10 MB.")
+        uploaded_floorplan.seek(0)
+        with Image.open(uploaded_floorplan) as source_image:
+            source_image = source_image.convert("RGB")
+            source_image.thumbnail((2200, 2200))
+            floorplan_underlay = np.asarray(source_image)
+    except Exception as exc:
+        st.sidebar.error(f"Could not read the uploaded floor plan: {exc}")
 
 noise_floor_dbm, thermal_noise_dbm = calculate_noise_floor_dbm(
     bandwidth_mhz, noise_figure_db, temperature_k
@@ -1004,7 +1218,7 @@ uncovered = current_stats["uncovered"]
 
 background_image_b64, canvas_width, canvas_height, plot_bounds = make_floorplan_image(
     combined_signal, X, Y, st.session_state.wall_segments, room_width, room_height,
-    threshold, st.session_state.selected_wall_index,
+    threshold, st.session_state.selected_wall_index, floorplan_image=floorplan_underlay,
 )
 plot_left, plot_right, plot_bottom, plot_top = plot_bounds
 
@@ -1012,6 +1226,8 @@ plot_left, plot_right, plot_bottom, plot_top = plot_bounds
 # INTERACTIVE FLOOR-PLAN EDITOR
 # ============================================================
 st.subheader("Floor plan editor")
+if floorplan_underlay is not None:
+    st.info("Uploaded floor-plan image is displayed beneath the signal heatmap. It is stretched to the current room dimensions; adjust the room width and height to match its scale, then trace walls and openings manually.")
 st.markdown(
     '<div class="section-note">Draw walls, select and reshape wall endpoints, move openings, drag routers, and undo or redo canvas edits. '
     'The heatmap updates when the floor plan or router positions change.</div>',
@@ -1076,6 +1292,49 @@ if isinstance(editor_result, dict):
                 st.rerun()
 
 # ============================================================
+# INVALIDATE SAVED ANALYSES WHEN THE NETWORK CONFIGURATION CHANGES
+# ============================================================
+# Streamlit keeps session state across reruns. Without invalidation, an old
+# optimization/channel/experiment result could remain visible after the user
+# changes a wall, router, room size, frequency, or propagation setting.
+analysis_configuration = {
+    "room_width_m": float(room_width),
+    "room_height_m": float(room_height),
+    "frequency_mhz": int(frequency),
+    "bandwidth_mhz": int(bandwidth_mhz),
+    "transmit_power_dbm": float(transmit_power),
+    "path_loss_exponent": float(path_loss_exponent),
+    "coverage_threshold_dbm": float(threshold),
+    "router_count": int(router_count),
+    "wall_loss_scale": float(wall_loss_scale),
+    "noise_figure_db": float(noise_figure_db),
+    "temperature_k": float(temperature_k),
+    "noise_floor_dbm": float(noise_floor_dbm),
+    "shadowing_distribution": shadowing_distribution,
+    "shadowing_spatial_mode": shadowing_spatial_mode,
+    "shadowing_smoothing_sigma_m": float(shadowing_smoothing_sigma_m),
+    "live_shadowing_enabled": bool(live_shadowing_enabled),
+    "live_shadowing_sd_db": float(live_shadowing_sd),
+    "live_shadowing_seed": int(live_shadowing_seed),
+    "routers": [
+        {"x_m": float(point[0]), "y_m": float(point[1]), "channel": int(active_channels[i])}
+        for i, point in enumerate(active_positions)
+    ],
+    "walls": st.session_state.wall_segments,
+}
+current_analysis_signature = json.dumps(
+    analysis_configuration, sort_keys=True, separators=(",", ":")
+)
+previous_analysis_signature = st.session_state.get("_analysis_config_signature")
+if previous_analysis_signature is None:
+    # Clear any results carried over from a session created by an earlier app version.
+    if any(st.session_state.get(key) is not None for key in ANALYSIS_RESULT_KEYS):
+        clear_analysis_results()
+elif previous_analysis_signature != current_analysis_signature:
+    clear_analysis_results()
+st.session_state["_analysis_config_signature"] = current_analysis_signature
+
+# ============================================================
 # TOP-LEVEL LIVE SUMMARY
 # ============================================================
 st.divider()
@@ -1115,9 +1374,9 @@ with summary_right:
 # ============================================================
 # ADVANCED ANALYSIS TABS
 # ============================================================
-tab_performance, tab_sinr, tab_optimizer, tab_validation, tab_experiments, tab_model = st.tabs([
+tab_performance, tab_sinr, tab_optimizer, tab_validation, tab_measurements, tab_experiments, tab_model = st.tabs([
     "Performance analysis", "SINR and channels", "Router optimization",
-    "Robustness testing", "Model experiments", "Model details",
+    "Robustness testing", "Measurement validation", "Model experiments", "Model details",
 ])
 
 with tab_performance:
@@ -1221,6 +1480,26 @@ with tab_optimizer:
         "Also optimize channel assignments after placement", value=True,
         key="optimize_channels_too",
     )
+    robust_optimizer_enabled = st.checkbox(
+        "Evaluate candidate placements across random shadowing realizations",
+        value=False, key="robust_optimizer_enabled",
+        help="Uses the same pre-generated shadowing scenarios for every candidate so layouts are compared fairly. It is slower than deterministic optimization.",
+    )
+    robust_controls = st.columns(2)
+    with robust_controls[0]:
+        robust_optimizer_trials = st.slider(
+            "Shadowing scenarios", 3, 8, 5, 1,
+            disabled=not robust_optimizer_enabled, key="robust_optimizer_trials",
+        )
+    with robust_controls[1]:
+        robust_optimizer_sd = st.slider(
+            "Shadowing SD (dB)", 0.0, 10.0, 4.0, 0.5,
+            disabled=not robust_optimizer_enabled, key="robust_optimizer_sd",
+        )
+    robust_optimizer_seed = st.number_input(
+        "Robust optimizer seed", min_value=0, max_value=999999, value=2026, step=1,
+        disabled=not robust_optimizer_enabled, key="robust_optimizer_seed",
+    )
 
     settings_col1, settings_col2 = st.columns(2)
     with settings_col1:
@@ -1243,9 +1522,41 @@ with tab_optimizer:
         "Detailed (13 × 9)": (13, 9),
     }
     candidate_cols, candidate_rows = resolution_options[resolution_label]
+    optimizer_settings_signature = json.dumps({
+        "objective": objective,
+        "optimize_channels": bool(optimize_channels_too),
+        "robust_enabled": bool(robust_optimizer_enabled),
+        "robust_trials": int(robust_optimizer_trials),
+        "robust_sd_db": float(robust_optimizer_sd),
+        "robust_seed": int(robust_optimizer_seed),
+        "candidate_cols": int(candidate_cols),
+        "candidate_rows": int(candidate_rows),
+        "refinement_rounds": int(refinement_rounds),
+        "shadowing_distribution": shadowing_distribution,
+        "shadowing_spatial_mode": shadowing_spatial_mode,
+        "smoothing_sigma_m": float(shadowing_smoothing_sigma_m),
+    }, sort_keys=True, separators=(",", ":"))
 
     if st.button("Optimize router positions and channels", type="primary", key="run_optimizer"):
         with st.spinner("Running greedy placement and multi-order refinement…"):
+            optimizer_shadowing_scenarios = None
+            if robust_optimizer_enabled:
+                opt_grid_x, opt_grid_y = 70, 52
+                opt_dx = room_width / max(opt_grid_x - 1, 1)
+                opt_dy = room_height / max(opt_grid_y - 1, 1)
+                opt_rng = np.random.default_rng(int(robust_optimizer_seed))
+                optimizer_shadowing_scenarios = []
+                for _scenario_index in range(int(robust_optimizer_trials)):
+                    optimizer_shadowing_scenarios.append([
+                        sample_shadowing_field(
+                            opt_rng, robust_optimizer_sd, (opt_grid_y, opt_grid_x),
+                            shadowing_distribution,
+                            spatial_mode=shadowing_spatial_mode,
+                            smoothing_sigma_m=shadowing_smoothing_sigma_m,
+                            grid_spacing_x_m=opt_dx, grid_spacing_y_m=opt_dy,
+                        )
+                        for _router in active_positions
+                    ])
             result = optimize_router_positions(
                 active_positions,
                 st.session_state.wall_segments,
@@ -1262,10 +1573,16 @@ with tab_optimizer:
                 candidate_cols=candidate_cols,
                 candidate_rows=candidate_rows,
                 refinement_rounds=refinement_rounds,
+                shadowing_scenarios=optimizer_shadowing_scenarios,
             )
 
             if result is not None:
                 result["channels"] = tuple(active_channels)
+                result["settings_signature"] = optimizer_settings_signature
+                result["candidate_grid"] = (int(candidate_cols), int(candidate_rows))
+                result["optimize_channels"] = bool(optimize_channels_too)
+                result["robust_seed"] = int(robust_optimizer_seed) if robust_optimizer_enabled else None
+                result["robust_sd_db"] = float(robust_optimizer_sd) if robust_optimizer_enabled else None
 
                 if optimize_channels_too:
                     opt_x = np.linspace(0.0, room_width, 100)
@@ -1292,20 +1609,35 @@ with tab_optimizer:
                 )
 
     result = st.session_state.optimization_result
+    if result and result.get("settings_signature") != optimizer_settings_signature:
+        # Do not leave a prior result looking current after optimizer controls change.
+        st.session_state.optimization_result = None
+        result = None
     if result:
         st.markdown("**Optimization result**")
-        result_cols = st.columns(3)
+        result_cols = st.columns(4)
         result_cols[0].metric("Coverage before", f"{result['before_coverage']:.2f}%")
         result_cols[1].metric(
             "Coverage after", f"{result['after_coverage']:.2f}%",
             delta=f"{result['after_coverage'] - result['before_coverage']:+.2f} pp",
         )
         result_cols[2].metric(
+            "5th-percentile coverage", f"{result['after_coverage_p5']:.2f}%",
+            help="For robust optimization this is the fifth percentile across the tested shadowing scenarios; otherwise it equals deterministic coverage.",
+        )
+        result_cols[3].metric(
             "Objective score", f"{result['after_score']:.2f}",
             delta=f"{result['after_score'] - result['before_score']:+.2f}",
         )
 
+        st.write(f"**Objective:** {'Average SINR' if result['objective'] == 'SINR' else 'Coverage'}")
         st.write(f"**Method:** {result['method']}")
+        if result.get("candidate_grid"):
+            st.write(f"**Initial candidate grid:** {result['candidate_grid'][0]} × {result['candidate_grid'][1]}")
+        if result.get("robust_shadowing"):
+            st.info(f"Placement was evaluated over {result['shadowing_scenarios']} fixed shadowing scenarios (SD {result['robust_sd_db']:.1f} dB, seed {result['robust_seed']}). Channel reassignment, if enabled, is still performed on the deterministic signal map.")
+        else:
+            st.caption("This is deterministic placement optimization. Random shadowing is not used to score candidate positions unless the multi-scenario option is enabled.")
         st.write(f"**Update orders tested:** {result['orders_tested']}")
         st.write(f"**Refinement rounds:** {result['refinement_rounds']}")
         st.write(f"**Unique layouts evaluated:** {result['evaluations']:,}")
@@ -1366,6 +1698,22 @@ with tab_validation:
             "distribution": shadowing_distribution,
             "spatial_mode": shadowing_spatial_mode,
             "smoothing_sigma_m": float(shadowing_smoothing_sigma_m),
+            "configuration": {
+                "building": {"width_m": float(room_width), "height_m": float(room_height)},
+                "walls": st.session_state.wall_segments,
+                "routers": [
+                    {"x_m": float(point[0]), "y_m": float(point[1]), "channel": int(st.session_state.channel_assignments[i])}
+                    for i, point in enumerate(st.session_state.router_positions)
+                ],
+                "frequency_mhz": int(frequency), "bandwidth_mhz": int(bandwidth_mhz),
+                "transmit_power_dbm": float(transmit_power),
+                "path_loss_exponent": float(path_loss_exponent),
+                "coverage_threshold_dbm": float(threshold),
+                "wall_loss_scale": float(wall_loss_scale),
+                "temperature_k": float(temperature_k),
+                "noise_figure_db": float(noise_figure_db),
+                "noise_floor_dbm": float(noise_floor_dbm),
+            },
         }
     validation = st.session_state.validation_result
     if validation:
@@ -1378,19 +1726,24 @@ with tab_validation:
         )
         st.caption(
             f"Showing saved results from {validation.get('distribution', 'Gaussian (normal)')} "
-            f"{pattern_text} shadowing ({validation['trials']} trials, SD {validation['sd']:.1f} dB). "
-            "Run the test again to use changed settings."
+            f"{pattern_text} shadowing ({validation['trials']} trials, SD {validation['sd']:.1f} dB, "
+            f"seed {validation.get('seed', 'unknown')}). Run the test again to use changed settings."
         )
         comparison_rows = []
         for count in (1, 2, 3):
             values = validation["comparisons"][count]
+            coverage_summary = summarize_trials(values["coverage"])
+            sinr_summary = summarize_trials(values["mean_sinr"])
             comparison_rows.append({
                 "Routers": count,
-                "Mean coverage (%)": f"{np.mean(values['coverage']):.2f}",
-                "Coverage SD (pp)": f"{np.std(values['coverage'], ddof=1):.2f}",
-                "Best coverage (%)": f"{np.max(values['coverage']):.2f}",
-                "Worst coverage (%)": f"{np.min(values['coverage']):.2f}",
-                "Mean SINR (dB)": f"{np.mean(values['mean_sinr']):.2f}",
+                "Mean coverage (%)": f"{coverage_summary['mean']:.2f}",
+                "Median coverage (%)": f"{coverage_summary['median']:.2f}",
+                "Coverage SD (pp)": f"{coverage_summary['sd']:.2f}",
+                "5th percentile (%)": f"{coverage_summary['p5']:.2f}",
+                "95% CI for mean (%)": f"[{coverage_summary['ci_low']:.2f}, {coverage_summary['ci_high']:.2f}]",
+                "Best coverage (%)": f"{coverage_summary['maximum']:.2f}",
+                "Worst coverage (%)": f"{coverage_summary['minimum']:.2f}",
+                "Mean SINR (dB)": f"{sinr_summary['mean']:.2f}",
                 "Mean minimum SINR (dB)": f"{np.mean(values['min_sinr']):.2f}",
             })
         st.dataframe(comparison_rows, use_container_width=True, hide_index=True)
@@ -1408,18 +1761,268 @@ with tab_validation:
 
         csv_buffer = StringIO()
         writer = csv.writer(csv_buffer)
-        writer.writerow(["routers", "trial", "coverage_percent", "mean_sinr_db", "minimum_sinr_db"])
+        saved_configuration = validation.get("configuration", {})
+        reproducibility_metadata = {
+            **saved_configuration,
+            "shadowing_distribution": validation.get("distribution", shadowing_distribution),
+            "shadowing_spatial_mode": validation.get("spatial_mode", shadowing_spatial_mode),
+            "smoothing_sigma_m": float(validation.get("smoothing_sigma_m", shadowing_smoothing_sigma_m)),
+            "shadowing_sd_db": float(validation["sd"]),
+            "random_seed": int(validation["seed"]),
+            "trials": int(validation["trials"]),
+        }
+        writer.writerow(["routers", "trial", "coverage_percent", "mean_sinr_db", "minimum_sinr_db", "settings_json"])
         for count in (1, 2, 3):
             values = validation["comparisons"][count]
+            settings_for_count = dict(reproducibility_metadata)
+            if "routers" in settings_for_count:
+                settings_for_count["routers"] = settings_for_count["routers"][:count]
+            settings_for_count["router_count"] = count
+            metadata_json = json.dumps(settings_for_count, separators=(",", ":"), sort_keys=True)
             for idx in range(len(values["coverage"])):
                 writer.writerow([count, idx + 1, values["coverage"][idx],
-                                 values["mean_sinr"][idx], values["min_sinr"][idx]])
+                                 values["mean_sinr"][idx], values["min_sinr"][idx], metadata_json])
         st.download_button("Download trial results (CSV)", csv_buffer.getvalue(),
                            file_name="wifi_robustness_trials.csv", mime="text/csv")
+        summary_csv = pd.DataFrame(comparison_rows).to_csv(index=False)
+        st.download_button("Download robustness summary (CSV)", summary_csv,
+                           file_name="wifi_robustness_summary.csv", mime="text/csv")
     else:
         st.info("Run the trial analysis to compare one-, two-, and three-router configurations.")
 
+with tab_measurements:
+    st.subheader("Measured-versus-predicted validation")
+    st.write("Enter or upload measured Wi-Fi RSSI points to compare them with the simulator's deterministic prediction at the same coordinates. This tool calculates error statistics; it does not create or assume real measurements.")
+    st.caption("CSV columns must be named x_m, y_m, measured_rssi_dbm. Coordinates are in meters from the lower-left corner of the modeled floor plan. Predictions use the current router positions and current material-aware propagation settings, without a random shadowing realization.")
+    template_df = pd.DataFrame([
+        {"x_m": np.nan, "y_m": np.nan, "measured_rssi_dbm": np.nan},
+        {"x_m": np.nan, "y_m": np.nan, "measured_rssi_dbm": np.nan},
+        {"x_m": np.nan, "y_m": np.nan, "measured_rssi_dbm": np.nan},
+    ])
+    measurement_upload = st.file_uploader("Upload measurement CSV", type=["csv"], key="measurement_csv_upload")
+    measurement_source = template_df
+    if measurement_upload is not None:
+        try:
+            measurement_upload.seek(0)
+            loaded_measurements = pd.read_csv(measurement_upload)
+            required_columns = ["x_m", "y_m", "measured_rssi_dbm"]
+            missing_columns = [column for column in required_columns if column not in loaded_measurements.columns]
+            if missing_columns:
+                st.error("CSV is missing required columns: " + ", ".join(missing_columns))
+            else:
+                measurement_source = loaded_measurements[required_columns].copy()
+        except Exception as exc:
+            st.error(f"Could not read measurement CSV: {exc}")
+    st.download_button(
+        "Download blank measurement template (CSV)",
+        template_df.to_csv(index=False), file_name="wifi_measurement_template.csv",
+        mime="text/csv",
+    )
+    edited_measurements = st.data_editor(
+        measurement_source, num_rows="dynamic", use_container_width=True,
+        key="measurement_validation_editor",
+        column_config={
+            "x_m": st.column_config.NumberColumn("X (m)", min_value=0.0, step=0.1, format="%.2f"),
+            "y_m": st.column_config.NumberColumn("Y (m)", min_value=0.0, step=0.1, format="%.2f"),
+            "measured_rssi_dbm": st.column_config.NumberColumn("Measured RSSI (dBm)", step=0.5, format="%.2f"),
+        },
+    )
+    if st.button("Compare measurements with model", type="primary", key="run_measurement_validation"):
+        clean = edited_measurements.dropna(subset=["x_m", "y_m", "measured_rssi_dbm"]).copy()
+        for column in ("x_m", "y_m", "measured_rssi_dbm"):
+            clean[column] = pd.to_numeric(clean[column], errors="coerce")
+        clean = clean.replace([np.inf, -np.inf], np.nan).dropna()
+        inside = (
+            (clean["x_m"] >= 0.0) & (clean["x_m"] <= room_width)
+            & (clean["y_m"] >= 0.0) & (clean["y_m"] <= room_height)
+        )
+        outside_count = int((~inside).sum())
+        clean = clean.loc[inside].copy()
+        if len(clean) < 2:
+            st.session_state.measurement_validation_result = None
+            st.error("Enter at least two valid measurement points inside the current room bounds.")
+        else:
+            meas_x = clean["x_m"].to_numpy(dtype=float)
+            meas_y = clean["y_m"].to_numpy(dtype=float)
+            point_powers = compute_router_power_grid(
+                meas_x.reshape(1, -1), meas_y.reshape(1, -1), active_positions,
+                st.session_state.wall_segments, frequency, transmit_power,
+                path_loss_exponent, wall_loss_scale,
+            )
+            predicted = combine_signal_strength(point_powers).reshape(-1)
+            measured = clean["measured_rssi_dbm"].to_numpy(dtype=float)
+            residual = predicted - measured
+            result_frame = clean.copy()
+            result_frame["predicted_rssi_dbm"] = predicted
+            result_frame["prediction_error_db"] = residual
+            mae = float(np.mean(np.abs(residual)))
+            rmse = float(np.sqrt(np.mean(residual ** 2)))
+            bias = float(np.mean(residual))
+            st.session_state.measurement_validation_result = {
+                "rows": result_frame.to_dict(orient="records"),
+                "mae": mae, "rmse": rmse, "bias": bias,
+                "outside_count": outside_count,
+                "room_width": float(room_width), "room_height": float(room_height),
+                "frequency_mhz": int(frequency), "threshold_dbm": float(threshold),
+            }
+    measurement_result = st.session_state.measurement_validation_result
+    if measurement_result:
+        st.caption(
+            f"Showing saved validation from {len(measurement_result['rows'])} measurement points "
+            "using the settings and floor plan at the time of the run. Re-run after changing the data or model."
+        )
+        if measurement_result.get("outside_count", 0):
+            st.warning(f"Ignored {measurement_result['outside_count']} row(s) outside the room bounds.")
+        metric_cols = st.columns(3)
+        metric_cols[0].metric("Mean absolute error", f"{measurement_result['mae']:.2f} dB")
+        metric_cols[1].metric("Root mean squared error", f"{measurement_result['rmse']:.2f} dB")
+        metric_cols[2].metric("Prediction bias", f"{measurement_result['bias']:+.2f} dB", help="Positive bias means the model predicted a stronger signal than was measured.")
+        result_frame = pd.DataFrame(measurement_result["rows"])
+        st.dataframe(result_frame.round(2), use_container_width=True, hide_index=True)
+        fig_meas, ax_meas = plt.subplots(figsize=(6.5, 4.5))
+        ax_meas.scatter(result_frame["measured_rssi_dbm"], result_frame["predicted_rssi_dbm"])
+        min_value = float(min(result_frame["measured_rssi_dbm"].min(), result_frame["predicted_rssi_dbm"].min()))
+        max_value = float(max(result_frame["measured_rssi_dbm"].max(), result_frame["predicted_rssi_dbm"].max()))
+        ax_meas.plot([min_value, max_value], [min_value, max_value], linestyle="--")
+        ax_meas.set_xlabel("Measured RSSI (dBm)")
+        ax_meas.set_ylabel("Predicted RSSI (dBm)")
+        ax_meas.set_title("Predicted vs. measured signal strength")
+        ax_meas.grid(alpha=0.25)
+        fig_meas.tight_layout()
+        st.pyplot(fig_meas, use_container_width=True)
+        plt.close(fig_meas)
+        st.download_button(
+            "Download measured-versus-predicted results (CSV)",
+            result_frame.to_csv(index=False), file_name="wifi_measurement_validation_results.csv",
+            mime="text/csv",
+        )
+
 with tab_experiments:
+    st.subheader("Original assignment experiments")
+    st.caption("These five controlled experiments hold the current floor plan and all unlisted settings fixed. The fixed 12 dB / 6 dB wall-loss test is intentionally separate from the app's material-and-thickness model.")
+    exp_walls = st.session_state.wall_segments
+    exp_wall_options = list(range(len(exp_walls)))
+    exp_door_options = [i for i, wall in enumerate(exp_walls) if wall["door_enabled"] and wall["door_width"] > 0]
+    exp_controls = st.columns(3)
+    with exp_controls[0]:
+        exp_remove_wall = st.selectbox(
+            "Experiment 4: wall to remove", exp_wall_options,
+            format_func=lambda i: f"Wall {i + 1} ({exp_walls[i]['material']})",
+            disabled=not exp_wall_options, key="required_exp_remove_wall",
+        ) if exp_wall_options else None
+    with exp_controls[1]:
+        exp_door_wall = st.selectbox(
+            "Experiment 5: doorway wall", exp_door_options,
+            format_func=lambda i: f"Wall {i + 1} ({exp_walls[i]['material']})",
+            disabled=not exp_door_options, key="required_exp_door_wall",
+        ) if exp_door_options else None
+    with exp_controls[2]:
+        exp_router_index = st.selectbox(
+            "Router to move into doorway", list(range(router_count)),
+            format_func=lambda i: f"Router {i + 1}", key="required_exp_router",
+        )
+
+    if st.button("Run all five required experiments", type="primary", key="run_required_experiments"):
+        rows = []
+        def add_experiment_row(name, baseline_label, modified_label, baseline_metrics, modified_metrics):
+            rows.append({
+                "Experiment": name,
+                "Baseline": baseline_label,
+                "Modified": modified_label,
+                "Baseline coverage (%)": baseline_metrics["coverage"],
+                "Modified coverage (%)": modified_metrics["coverage"],
+                "Change (percentage points)": modified_metrics["coverage"] - baseline_metrics["coverage"],
+                "Baseline mean SINR (dB)": baseline_metrics["mean_sinr"],
+                "Modified mean SINR (dB)": modified_metrics["mean_sinr"],
+            })
+
+        # 1. Transmit power 20 -> 14 dBm.
+        base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency, 20.0,
+                                           path_loss_exponent, threshold, wall_loss_scale,
+                                           active_channels, noise_floor_dbm)
+        changed = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency, 14.0,
+                                              path_loss_exponent, threshold, wall_loss_scale,
+                                              active_channels, noise_floor_dbm)
+        add_experiment_row("1. Reduce transmit power", "20 dBm", "14 dBm", base, changed)
+
+        # 2. Fixed per-wall attenuation 12 -> 6 dB (assignment experiment).
+        base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
+                                           transmit_power, path_loss_exponent, threshold,
+                                           wall_loss_scale, active_channels, noise_floor_dbm,
+                                           wall_loss_override_db=12.0)
+        changed = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
+                                              transmit_power, path_loss_exponent, threshold,
+                                              wall_loss_scale, active_channels, noise_floor_dbm,
+                                              wall_loss_override_db=6.0)
+        add_experiment_row("2. Reduce fixed wall loss", "12 dB per wall crossing", "6 dB per wall crossing", base, changed)
+
+        # 3. Path-loss exponent 3.5 -> 3.0.
+        base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
+                                           transmit_power, 3.5, threshold, wall_loss_scale,
+                                           active_channels, noise_floor_dbm)
+        changed = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
+                                              transmit_power, 3.0, threshold, wall_loss_scale,
+                                              active_channels, noise_floor_dbm)
+        add_experiment_row("3. Reduce path-loss exponent", "n = 3.5", "n = 3.0", base, changed)
+
+        # 4. Remove a selected wall.
+        if exp_remove_wall is not None:
+            base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
+                                               transmit_power, path_loss_exponent, threshold,
+                                               wall_loss_scale, active_channels, noise_floor_dbm)
+            remaining_walls = [wall for i, wall in enumerate(exp_walls) if i != exp_remove_wall]
+            changed = evaluate_experiment_metrics(X, Y, active_positions, remaining_walls, frequency,
+                                                  transmit_power, path_loss_exponent, threshold,
+                                                  wall_loss_scale, active_channels, noise_floor_dbm)
+            add_experiment_row("4. Remove one wall", f"All {len(exp_walls)} walls", f"Remove wall {exp_remove_wall + 1}", base, changed)
+
+        # 5. Move a selected router to the center of a configured door opening.
+        if exp_door_wall is not None:
+            door_wall = exp_walls[exp_door_wall]
+            door_point = (
+                door_wall["x1"] + door_wall["door_center"] * (door_wall["x2"] - door_wall["x1"]),
+                door_wall["y1"] + door_wall["door_center"] * (door_wall["y2"] - door_wall["y1"]),
+            )
+            moved_positions = list(active_positions)
+            moved_positions[int(exp_router_index)] = door_point
+            base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
+                                               transmit_power, path_loss_exponent, threshold,
+                                               wall_loss_scale, active_channels, noise_floor_dbm)
+            changed = evaluate_experiment_metrics(X, Y, moved_positions, exp_walls, frequency,
+                                                  transmit_power, path_loss_exponent, threshold,
+                                                  wall_loss_scale, active_channels, noise_floor_dbm)
+            add_experiment_row("5. Move a router into a doorway", f"Original router position", f"Router {exp_router_index + 1} at ({door_point[0]:.2f}, {door_point[1]:.2f}) m", base, changed)
+
+        st.session_state.required_experiments_result = rows
+        st.session_state.required_experiments_signature = json.dumps({
+            "network": current_analysis_signature,
+            "remove_wall": exp_remove_wall,
+            "door_wall": exp_door_wall,
+            "router_index": int(exp_router_index),
+        }, sort_keys=True, separators=(",", ":"))
+
+    current_required_experiments_signature = json.dumps({
+        "network": current_analysis_signature,
+        "remove_wall": exp_remove_wall,
+        "door_wall": exp_door_wall,
+        "router_index": int(exp_router_index),
+    }, sort_keys=True, separators=(",", ":"))
+    if (st.session_state.required_experiments_result is not None
+            and st.session_state.get("required_experiments_signature") != current_required_experiments_signature):
+        st.session_state.required_experiments_result = None
+        st.session_state.required_experiments_signature = None
+    required_results = st.session_state.required_experiments_result
+    if required_results:
+        st.dataframe(pd.DataFrame(required_results).round(2), use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download five-experiment results (CSV)",
+            pd.DataFrame(required_results).to_csv(index=False),
+            file_name="wifi_required_experiments.csv", mime="text/csv",
+        )
+        if len(required_results) < 5:
+            st.warning("Experiments 4 and/or 5 were skipped because the current floor plan needs at least one wall or a wall with an enabled opening. Add/select those features and rerun.")
+
+    st.divider()
     st.subheader("Frequency-band comparison")
     st.write("Compare 2.4 GHz and 5 GHz using the same room, walls, router positions, and radio assumptions.")
     if st.button("Compare frequency bands", key="compare_frequency"):
@@ -1452,6 +2055,56 @@ with tab_experiments:
         st.dataframe(freq_rows, use_container_width=True, hide_index=True)
     else:
         st.info("Run the comparison to see the effect of frequency on this floor plan.")
+
+    st.divider()
+    st.subheader("Reference-model comparison: ITU-R P.1238-13")
+    st.write("Compare the app's explicit material-and-thickness wall model with the ITU-R site-general office reference models. The ITU reference implicitly represents typical same-floor indoor effects, so the drawn walls are not added again in those two comparison curves.")
+    if st.button("Compare current model with ITU-R office references", key="compare_itu_p1238"):
+        current_reference_metrics = evaluate_experiment_metrics(
+            X, Y, active_positions, st.session_state.wall_segments, frequency,
+            transmit_power, path_loss_exponent, threshold, wall_loss_scale,
+            active_channels, noise_floor_dbm,
+        )
+        itu_results = {"Current material-aware model": current_reference_metrics}
+        itu_details = {}
+        for environment in ("Office LoS", "Office NLoS"):
+            itu_power_grids, sigma_value, distance_range, valid_mask = compute_itu_p1238_power_grid(
+                X, Y, active_positions, frequency, transmit_power, environment,
+            )
+            itu_signal = combine_signal_strength(itu_power_grids)
+            itu_sinr = calculate_sinr(itu_power_grids, active_channels, noise_floor_dbm)
+            if np.any(valid_mask):
+                itu_results[environment] = {
+                    "coverage": coverage_percentage(itu_signal[valid_mask], threshold),
+                    "mean_sinr": float(np.mean(itu_sinr[valid_mask])),
+                    "minimum_sinr": float(np.min(itu_sinr[valid_mask])),
+                    "mean_signal": float(np.mean(itu_signal[valid_mask])),
+                    "valid_area_percent": float(np.mean(valid_mask) * 100.0),
+                }
+            else:
+                itu_results[environment] = {
+                    "coverage": float("nan"), "mean_sinr": float("nan"),
+                    "minimum_sinr": float("nan"), "mean_signal": float("nan"),
+                    "valid_area_percent": 0.0,
+                }
+            itu_details[environment] = {"sigma_db": sigma_value, "distance_range_m": distance_range}
+        st.session_state.itu_p1238_result = {"results": itu_results, "details": itu_details,
+                                             "frequency_mhz": int(frequency), "threshold": float(threshold)}
+    itu_saved = st.session_state.get("itu_p1238_result")
+    if itu_saved:
+        itu_rows = []
+        for name, values in itu_saved["results"].items():
+            extra = ""
+            if name in itu_saved["details"]:
+                info = itu_saved["details"][name]
+                extra = f"σ={info['sigma_db']:.2f} dB; valid distance {info['distance_range_m'][0]:.0f}–{info['distance_range_m'][1]:.0f} m"
+            itu_rows.append({"Model": name, "Coverage within valid range (%)": f"{values['coverage']:.2f}",
+                             "In-range floor area (%)": f"{values.get('valid_area_percent', 100.0):.1f}",
+                             "Mean signal (dBm)": f"{values['mean_signal']:.2f}",
+                             "Mean SINR (dB)": f"{values['mean_sinr']:.2f}", "Reference details": extra})
+        st.dataframe(itu_rows, use_container_width=True, hide_index=True)
+        st.caption("The ITU office LoS/NLoS curves shown here use median path loss. The listed σ values are the recommendation's shadow-fading standard deviations; this comparison does not draw random ITU shadowing samples. Coefficients are only used within their stated distance ranges. This comparison is not a validation of the app's material-specific model.")
+        st.markdown("Source: [ITU-R Recommendation P.1238-13 (September 2025)](https://www.itu.int/rec/R-REC-P.1238/en).")
 
     st.divider()
     st.subheader("Wall attenuation sensitivity")
@@ -1561,17 +2214,31 @@ with tab_experiments:
         }
     if st.session_state.get("building_size_benchmark"):
         benchmark = st.session_state.building_size_benchmark
+        benchmark_pattern = (
+            f"Gaussian-smoothed (σ = {benchmark['smoothing_sigma_m']:.2f} m)"
+            if benchmark.get("spatial_mode") == "Gaussian-smoothed (spatially correlated)"
+            else "independent"
+        )
+        st.caption(
+            f"Showing saved results from {benchmark['trials']} trials per scenario, "
+            f"shadowing SD {benchmark['sd']:.1f} dB, {benchmark.get('distribution', 'Gaussian (normal)')}, "
+            f"{benchmark_pattern}. Change settings and rerun to refresh."
+        )
         size_rows = []
         for size_label in ("Small (0.75×)", "Medium (1.00×)", "Large (1.25×)"):
             for count in (1, 2, 3):
                 data = benchmark["results"][size_label][count]
+                coverage_summary = summarize_trials(data["coverage"])
                 size_rows.append({
                     "Building": size_label,
                     "Routers": count,
-                    "Mean coverage (%)": f"{np.mean(data['coverage']):.2f}",
-                    "Coverage SD (pp)": f"{np.std(data['coverage'], ddof=1):.2f}",
-                    "Best (%)": f"{np.max(data['coverage']):.2f}",
-                    "Worst (%)": f"{np.min(data['coverage']):.2f}",
+                    "Mean coverage (%)": f"{coverage_summary['mean']:.2f}",
+                    "Median coverage (%)": f"{coverage_summary['median']:.2f}",
+                    "Coverage SD (pp)": f"{coverage_summary['sd']:.2f}",
+                    "5th percentile (%)": f"{coverage_summary['p5']:.2f}",
+                    "95% CI for mean (%)": f"[{coverage_summary['ci_low']:.2f}, {coverage_summary['ci_high']:.2f}]",
+                    "Best (%)": f"{coverage_summary['maximum']:.2f}",
+                    "Worst (%)": f"{coverage_summary['minimum']:.2f}",
                     "Mean SINR (dB)": f"{np.mean(data['mean_sinr']):.2f}",
                 })
         st.dataframe(size_rows, use_container_width=True, hide_index=True)
@@ -1579,18 +2246,22 @@ with tab_experiments:
 with tab_model:
     st.subheader("Model assumptions and interpretation")
     st.markdown(
-        """
-**Signal propagation.** Received power is estimated with a logarithmic path-loss model. The selected path-loss exponent controls how quickly signal strength decreases with distance.
+        r"""
+**Log-distance propagation.** The app uses \(P_r(d)=P_t-[L_{FS}(f,1\,m)+10n\log_{10}(\max(d,1\,m))]-\sum L_{wall}+X_\sigma\), with frequency in MHz in the free-space reference-loss equation. The path-loss exponent \(n\) is user-configurable. Distance is floored at 1 m to avoid a singularity.
 
-**Building materials.** Each wall crossing adds an illustrative material loss scaled by wall thickness. An enabled opening removes that wall's attenuation for rays crossing the opening.
+**Building materials.** Each intersected wall adds an illustrative material loss scaled linearly by thickness relative to a reference thickness. The material values are tunable assumptions, not universal measurements. Openings are represented as zero attenuation over their configured segment.
 
-**Shadowing.** Random shadowing is added in dB using the selected underlying distribution. The spatial pattern can be independent point-by-point noise or a Gaussian-smoothed field. Gaussian smoothing creates spatially correlated regions in which nearby locations tend to have similar shadowing values. The smoothed field is re-centered and rescaled to preserve the selected standard deviation. This is a simplified spatial-correlation model, not a site-calibrated indoor channel model.
+**Shadowing.** The base random field can be Gaussian or uniform. Gaussian smoothing creates a spatially correlated field by convolution with a Gaussian kernel. The realized field is re-centered and rescaled to the requested standard deviation. This is a stylized correlation model; it does not claim a particular measured indoor correlation distance.
 
-**Noise and SINR.** Thermal noise is calculated from Boltzmann's constant, temperature, and bandwidth, then receiver noise figure is added. The strongest received router is selected as the serving router. Other routers on the same configured channel are treated as interference.
+**Noise and SINR.** Thermal noise is calculated from Boltzmann's constant, absolute temperature, and bandwidth, then receiver noise figure is added. The strongest received router is the serving router. Other same-channel routers contribute interference under the simplified channel abstraction.
 
-**Channel simplification.** The app uses 2.4 GHz channels 1, 6, and 11, and representative 5 GHz channel groups 36, 100, and 149. The selected options are treated as mutually non-overlapping for this model; actual overlap depends on channel width, regulatory domain, and device configuration.
+**Channel assumptions.** The 2.4 GHz model is restricted to 20 MHz and uses channels 1, 6, and 11. The 5 GHz model offers 20/40/80 MHz and uses representative non-overlapping channel groups labelled 36, 100, and 149. This is not a full regulatory channel planner and does not calculate adjacent-channel leakage.
 
-**Limitations.** The model does not currently calculate diffraction, reflections, multipath fading, antenna directionality, furniture attenuation, or site-calibrated material parameters. It should be used for comparative planning and experimentation, not as a guarantee of real-world coverage.
+**ITU reference model.** The optional office comparison implements the site-general median path-loss coefficients in ITU-R P.1238-13, September 2025. The office LoS model uses (α, β, γ, σ) = (1.47, 34.17, 2.08, 3.68 dB); office NLoS uses (2.39, 30.13, 2.40, 5.01 dB). The reference model statistically includes typical same-floor indoor effects, so explicit wall losses are not added again. Coverage is computed only over the portion of the floor plan within the model's stated maximum distance; out-of-range points are excluded rather than extrapolated. See [ITU-R P.1238-13](https://www.itu.int/rec/R-REC-P.1238/en).
+
+**Optimizer.** Deterministic mode optimizes the nominal model without random shadowing. Optional multi-scenario mode evaluates every candidate against the same pre-generated shadowing fields, so candidates are compared consistently. The optimizer uses greedy placement and coordinate descent; it is heuristic and does not guarantee a global optimum.
+
+**Limitations.** The material-aware model does not calculate diffraction, reflections, multipath fading, antenna directionality, furniture attenuation, floor-to-floor propagation, or site-calibrated material parameters. The ITU office curves are empirical site-general references, not a geometry-specific substitute for ray tracing. Use results for comparative planning, not as guarantees of real-world coverage.
         """
     )
     st.markdown("**Current parameters**")
@@ -1607,7 +2278,45 @@ with tab_model:
     ]
     st.dataframe(parameter_rows, use_container_width=True, hide_index=True)
 
+    configuration_export = {
+        "schema_version": 1,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "building": {
+            "width_m": float(room_width), "height_m": float(room_height),
+            "uploaded_floorplan_image_filename": uploaded_floorplan.name if uploaded_floorplan is not None else None,
+            "uploaded_image_embedded": False,
+        },
+        "walls": st.session_state.wall_segments,
+        "routers": [
+            {"x_m": float(point[0]), "y_m": float(point[1]), "channel": int(active_channels[i])}
+            for i, point in enumerate(active_positions)
+        ],
+        "radio": {
+            "frequency_mhz": int(frequency), "bandwidth_mhz": int(bandwidth_mhz),
+            "transmit_power_dbm": float(transmit_power),
+            "path_loss_exponent": float(path_loss_exponent),
+            "coverage_threshold_dbm": float(threshold),
+            "wall_loss_scale": float(wall_loss_scale),
+        },
+        "noise": {"temperature_k": float(temperature_k), "noise_figure_db": float(noise_figure_db),
+                  "receiver_noise_floor_dbm": float(noise_floor_dbm)},
+        "shadowing": {
+            "distribution": shadowing_distribution, "spatial_mode": shadowing_spatial_mode,
+            "smoothing_sigma_m": float(shadowing_smoothing_sigma_m),
+            "live_enabled": bool(live_shadowing_enabled), "live_sd_db": float(live_shadowing_sd),
+            "live_seed": int(live_shadowing_seed),
+        },
+        "coverage": {"estimated_percent": float(coverage), "mean_sinr_db": float(np.mean(current_sinr)),
+                     "minimum_sinr_db": float(np.min(current_sinr))},
+        "model_notes": "Material attenuation values and channel assumptions are illustrative; see the Model details tab.",
+    }
+    st.download_button(
+        "Download current network configuration (JSON)",
+        json.dumps(configuration_export, indent=2),
+        file_name="wifi_network_configuration.json", mime="application/json",
+    )
+
 st.caption(
-    "Results are estimates from a simplified indoor propagation model. Material losses and channel assumptions are illustrative; "
-    "validate important placement decisions with measurements in the actual building."
+    "Results are estimates from simplified indoor propagation models. Material losses and channel assumptions are illustrative; "
+    "use the Measurement validation tab to compare predictions with actual RSSI observations before relying on a placement decision."
 )
