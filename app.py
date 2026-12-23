@@ -856,9 +856,22 @@ ANALYSIS_RESULT_KEYS = (
 
 
 def clear_analysis_results():
-    """Remove all analysis outputs so results from an old layout cannot be misread."""
+    """Invalidate analysis outputs without deleting their session-state keys.
+
+    Streamlit widgets and later render code may access these attributes directly.
+    Assigning None keeps every result key present across reruns and avoids
+    AttributeError/KeyError after a configuration change.
+    """
     for result_key in ANALYSIS_RESULT_KEYS:
-        st.session_state.pop(result_key, None)
+        st.session_state[result_key] = None
+
+
+# Ensure every analysis-result key exists before any tab accesses it. This is
+# especially important after an app update when an existing Streamlit session
+# may have been created by an older version of the app.
+for _analysis_result_key in ANALYSIS_RESULT_KEYS:
+    if _analysis_result_key not in st.session_state:
+        st.session_state[_analysis_result_key] = None
 
 
 if "wall_segments" not in st.session_state:
