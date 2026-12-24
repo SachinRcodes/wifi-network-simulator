@@ -909,6 +909,10 @@ ANALYSIS_RESULT_KEYS = (
     "thickness_model_result",
     "pathloss_sensitivity_result",
     "building_size_benchmark",
+    # Results for the three standalone pre-submission experiments.
+    "supplemental_frequency_experiment",
+    "supplemental_wall_experiment",
+    "supplemental_pathloss_experiment",
 )
 
 
@@ -1456,9 +1460,9 @@ with summary_right:
 # ============================================================
 # ADVANCED ANALYSIS TABS
 # ============================================================
-tab_performance, tab_sinr, tab_optimizer, tab_validation, tab_measurements, tab_model = st.tabs([
+tab_performance, tab_sinr, tab_optimizer, tab_validation, tab_measurements, tab_model, tab_experiments = st.tabs([
     "Performance analysis", "SINR and channels", "Router optimization",
-    "Robustness testing", "Measurement validation", "Model details",
+    "Robustness testing", "Measurement validation", "Model details", "Experiments",
 ])
 
 with tab_performance:
@@ -2065,6 +2069,254 @@ with tab_model:
         json.dumps(configuration_export, indent=2),
         file_name="wifi_network_configuration.json", mime="application/json",
     )
+
+
+with tab_experiments:
+    st.subheader("Controlled model experiments")
+    st.caption(
+        "These experiments use the current floor plan, router locations, transmit power, "
+        "and coverage threshold. Each experiment has its own Run button. Running one "
+        "does not move routers, edit walls, or change the simulator settings."
+    )
+    st.info(
+        "All three experiments are deterministic: random shadowing is disabled during "
+        "these comparisons so the tested variable is not mixed with a new random field. "
+        "Results are cleared automatically when the network configuration changes."
+    )
+
+    # --------------------------------------------------------
+    # Experiment 1: frequency-band comparison
+    # --------------------------------------------------------
+    st.markdown("### 1. Frequency-band comparison")
+    st.write(
+        "Compare 2.4 GHz and 5 GHz with the same floor plan, router positions, "
+        "transmit power, path-loss exponent, wall model, and coverage threshold. "
+        "Both bands use 20 MHz bandwidth and the same receiver noise settings. "
+        "Each router receives a distinct representative non-overlapping channel "
+        "within the band, keeping co-channel interference out of this frequency comparison."
+    )
+    if st.button("Run frequency comparison", key="supplemental_run_frequency"):
+        frequency_rows = []
+        experiment_noise_floor, _ = calculate_noise_floor_dbm(
+            20.0, noise_figure_db, temperature_k
+        )
+        for test_frequency in (2400, 5000):
+            test_powers = compute_router_power_grid(
+                X, Y, active_positions, st.session_state.wall_segments,
+                test_frequency, transmit_power, path_loss_exponent,
+                wall_loss_scale, shadowing_db=None,
+            )
+            test_signal = combine_signal_strength(test_powers)
+            test_channels = CHANNEL_SETS[test_frequency][:len(active_positions)]
+            test_sinr = calculate_sinr(
+                test_powers, test_channels, experiment_noise_floor
+            )
+            test_stats = summarize_signal(test_signal, threshold, X, Y)
+            frequency_rows.append({
+                "Frequency": f"{test_frequency / 1000:.1f} GHz",
+                "Coverage (%)": test_stats["coverage"],
+                "Uncovered area (%)": test_stats["uncovered"],
+                "Mean RSSI (dBm)": float(np.mean(test_signal)),
+                "5th-percentile RSSI (dBm)": float(np.percentile(test_signal, 5)),
+                "Strongest RSSI (dBm)": test_stats["strongest"],
+                "Weakest RSSI (dBm)": test_stats["weakest"],
+                "Mean SINR (dB)": float(np.mean(test_sinr)),
+                "Area SINR ≥ 10 dB (%)": float(np.mean(test_sinr >= 10.0) * 100.0),
+            })
+        st.session_state.supplemental_frequency_experiment = {
+            "rows": frequency_rows,
+            "router_count": len(active_positions),
+            "bandwidth_mhz": 20.0,
+            "noise_figure_db": float(noise_figure_db),
+            "temperature_k": float(temperature_k),
+        }
+
+    frequency_result = st.session_state.get("supplemental_frequency_experiment")
+    if frequency_result:
+        frequency_frame = pd.DataFrame(frequency_result["rows"])
+        st.caption(
+            f"Saved run: {frequency_result['router_count']} router(s), "
+            f"20 MHz bandwidth, {frequency_result['noise_figure_db']:.1f} dB noise figure, "
+            f"and {frequency_result['temperature_k']:.0f} K."
+        )
+        st.dataframe(frequency_frame.round(2), use_container_width=True, hide_index=True)
+        fig_frequency, ax_frequency = plt.subplots(figsize=(7.5, 3.8))
+        ax_frequency.bar(
+            frequency_frame["Frequency"], frequency_frame["Coverage (%)"]
+        )
+        ax_frequency.set_ylim(0, 100)
+        ax_frequency.set_ylabel("Covered floor area (%)")
+        ax_frequency.set_title("Coverage by frequency band")
+        ax_frequency.grid(axis="y", alpha=0.25)
+        fig_frequency.tight_layout()
+        st.pyplot(fig_frequency, use_container_width=True)
+        plt.close(fig_frequency)
+        st.download_button(
+            "Download frequency comparison (CSV)",
+            frequency_frame.to_csv(index=False),
+            file_name="wifi_frequency_comparison.csv",
+            mime="text/csv",
+            key="supplemental_download_frequency",
+        )
+
+    st.divider()
+
+    # --------------------------------------------------------
+    # Experiment 2: wall attenuation and thickness sensitivity
+    # --------------------------------------------------------
+    st.markdown("### 2. Wall attenuation and thickness sensitivity")
+    st.write(
+        "Measure how the current wall layout affects coverage. The experiment compares "
+        "a no-interior-wall reference, material-only attenuation using each material's "
+        "reference thickness, and actual wall thickness at several multipliers of the "
+        "current wall-attenuation scale. Router locations and all radio settings remain fixed."
+    )
+    if not st.session_state.wall_segments:
+        st.caption(
+            "The current floor plan has no interior wall segments. The wall-model "
+            "scenarios will therefore produce identical results until walls are added."
+        )
+    if st.button("Run wall attenuation and thickness experiment", key="supplemental_run_walls"):
+        reference_thickness_walls = []
+        for wall in st.session_state.wall_segments:
+            reference_wall = dict(wall)
+            reference_wall["thickness"] = MATERIALS[wall["material"]]["reference_thickness_m"]
+            reference_thickness_walls.append(reference_wall)
+
+        wall_scenarios = [
+            ("No interior walls", [], 1.0),
+            ("Material-only reference thickness", reference_thickness_walls, wall_loss_scale),
+        ]
+        for multiplier in (0.5, 1.0, 1.5, 2.0):
+            wall_scenarios.append((
+                f"Actual thickness · {multiplier:.1f}× scale",
+                st.session_state.wall_segments,
+                float(wall_loss_scale) * multiplier,
+            ))
+
+        wall_rows = []
+        for scenario_label, scenario_walls, scenario_scale in wall_scenarios:
+            test_powers = compute_router_power_grid(
+                X, Y, active_positions, scenario_walls,
+                frequency, transmit_power, path_loss_exponent,
+                scenario_scale, shadowing_db=None,
+            )
+            test_signal = combine_signal_strength(test_powers)
+            test_sinr = calculate_sinr(
+                test_powers, active_channels, noise_floor_dbm
+            )
+            test_stats = summarize_signal(test_signal, threshold, X, Y)
+            wall_rows.append({
+                "Wall model": scenario_label,
+                "Coverage (%)": test_stats["coverage"],
+                "Uncovered area (%)": test_stats["uncovered"],
+                "Mean RSSI (dBm)": float(np.mean(test_signal)),
+                "5th-percentile RSSI (dBm)": float(np.percentile(test_signal, 5)),
+                "Mean SINR (dB)": float(np.mean(test_sinr)),
+                "Minimum SINR (dB)": float(np.min(test_sinr)),
+            })
+        st.session_state.supplemental_wall_experiment = {
+            "rows": wall_rows,
+            "wall_count": len(st.session_state.wall_segments),
+            "base_wall_scale": float(wall_loss_scale),
+        }
+
+    wall_result = st.session_state.get("supplemental_wall_experiment")
+    if wall_result:
+        wall_frame = pd.DataFrame(wall_result["rows"])
+        st.caption(
+            f"Saved run: {wall_result['wall_count']} wall segment(s); "
+            f"the 1.0× scenario uses the current wall-attenuation scale of "
+            f"{wall_result['base_wall_scale']:.1f}×."
+        )
+        st.dataframe(wall_frame.round(2), use_container_width=True, hide_index=True)
+        fig_walls, ax_walls = plt.subplots(figsize=(9, 4.0))
+        ax_walls.barh(wall_frame["Wall model"], wall_frame["Coverage (%)"])
+        ax_walls.set_xlim(0, 100)
+        ax_walls.set_xlabel("Covered floor area (%)")
+        ax_walls.set_title("Coverage under different wall-loss assumptions")
+        ax_walls.grid(axis="x", alpha=0.25)
+        fig_walls.tight_layout()
+        st.pyplot(fig_walls, use_container_width=True)
+        plt.close(fig_walls)
+        st.download_button(
+            "Download wall attenuation experiment (CSV)",
+            wall_frame.to_csv(index=False),
+            file_name="wifi_wall_attenuation_experiment.csv",
+            mime="text/csv",
+            key="supplemental_download_walls",
+        )
+
+    st.divider()
+
+    # --------------------------------------------------------
+    # Experiment 3: path-loss exponent sensitivity
+    # --------------------------------------------------------
+    st.markdown("### 3. Path-loss exponent sensitivity")
+    st.write(
+        "Test path-loss exponents from 2.0 to 4.0 while holding the frequency, "
+        "router positions, wall materials and thicknesses, transmit power, wall-loss "
+        "scale, receiver noise, and coverage threshold constant."
+    )
+    if st.button("Run path-loss exponent experiment", key="supplemental_run_pathloss"):
+        pathloss_rows = []
+        for test_exponent in (2.0, 2.5, 3.0, 3.5, 4.0):
+            test_powers = compute_router_power_grid(
+                X, Y, active_positions, st.session_state.wall_segments,
+                frequency, transmit_power, test_exponent,
+                wall_loss_scale, shadowing_db=None,
+            )
+            test_signal = combine_signal_strength(test_powers)
+            test_sinr = calculate_sinr(
+                test_powers, active_channels, noise_floor_dbm
+            )
+            test_stats = summarize_signal(test_signal, threshold, X, Y)
+            pathloss_rows.append({
+                "Path-loss exponent": test_exponent,
+                "Coverage (%)": test_stats["coverage"],
+                "Uncovered area (%)": test_stats["uncovered"],
+                "Mean RSSI (dBm)": float(np.mean(test_signal)),
+                "5th-percentile RSSI (dBm)": float(np.percentile(test_signal, 5)),
+                "Strongest RSSI (dBm)": test_stats["strongest"],
+                "Weakest RSSI (dBm)": test_stats["weakest"],
+                "Mean SINR (dB)": float(np.mean(test_sinr)),
+                "Area SINR ≥ 10 dB (%)": float(np.mean(test_sinr >= 10.0) * 100.0),
+            })
+        st.session_state.supplemental_pathloss_experiment = {
+            "rows": pathloss_rows,
+            "frequency_mhz": int(frequency),
+            "wall_loss_scale": float(wall_loss_scale),
+        }
+
+    pathloss_result = st.session_state.get("supplemental_pathloss_experiment")
+    if pathloss_result:
+        pathloss_frame = pd.DataFrame(pathloss_result["rows"])
+        st.caption(
+            f"Saved run: {pathloss_result['frequency_mhz'] / 1000:.1f} GHz, "
+            f"wall-attenuation scale {pathloss_result['wall_loss_scale']:.1f}×."
+        )
+        st.dataframe(pathloss_frame.round(2), use_container_width=True, hide_index=True)
+        fig_pathloss, ax_pathloss = plt.subplots(figsize=(7.5, 3.8))
+        ax_pathloss.plot(
+            pathloss_frame["Path-loss exponent"],
+            pathloss_frame["Coverage (%)"],
+            marker="o",
+        )
+        ax_pathloss.set_ylim(0, 100)
+        ax_pathloss.set_xlabel("Path-loss exponent (n)")
+        ax_pathloss.set_ylabel("Covered floor area (%)")
+        ax_pathloss.set_title("Coverage sensitivity to path-loss exponent")
+        ax_pathloss.grid(alpha=0.25)
+        fig_pathloss.tight_layout()
+        st.pyplot(fig_pathloss, use_container_width=True)
+        plt.close(fig_pathloss)
+        st.download_button(
+            "Download path-loss exponent experiment (CSV)",
+            pathloss_frame.to_csv(index=False),
+            file_name="wifi_pathloss_exponent_experiment.csv",
+            mime="text/csv",
+            key="supplemental_download_pathloss",
+        )
 
 st.caption(
     "Results are estimates from simplified indoor propagation models. Material losses and channel assumptions are illustrative; "
