@@ -1,3 +1,4 @@
+
 <!doctype html>
 <html>
 <head>
@@ -95,29 +96,29 @@
 </head>
 
 <body>
-  <div class="editor">
-    <div class="toolbar">
-      <button id="selectMode" class="active" type="button">
-        ↖ Select / Move
-      </button>
+<div class="editor">
+  <div class="toolbar">
+    <button id="selectMode" class="active" type="button">
+      ↖ Select / Move
+    </button>
 
-      <button id="drawMode" type="button">
-        ╱ Draw wall
-      </button>
+    <button id="drawMode" type="button">
+      ╱ Draw wall
+    </button>
 
-      <button id="deleteWall" class="danger" type="button" disabled>
-        Delete selected
-      </button>
+    <button id="deleteWall" class="danger" type="button" disabled>
+      Delete selected
+    </button>
 
-      <span class="hint" id="hint">
-        Click a wall to edit it. Drag a router or wall to move it.
-      </span>
-    </div>
-
-    <div class="canvas-wrap">
-      <canvas id="plan"></canvas>
-    </div>
+    <span class="hint" id="hint">
+      Click a wall to edit it. Drag a router or wall to move it.
+    </span>
   </div>
+
+  <div class="canvas-wrap">
+    <canvas id="plan"></canvas>
+  </div>
+</div>
 
 <script>
 (() => {
@@ -133,14 +134,37 @@
   let walls = [];
   let routers = [];
   let selectedWall = null;
-  let mode = "select";
   let interaction = null;
   let drawPreview = null;
   let sequence = 0;
 
+  // Preserve the active tool across Streamlit iframe rerenders.
+  const MODE_KEY = "wifi_floorplan_editor_mode_v2";
+
+  let mode = (() => {
+    try {
+      return sessionStorage.getItem(MODE_KEY) === "draw"
+        ? "draw"
+        : "select";
+    } catch (_) {
+      return "select";
+    }
+  })();
+
+  let snapIndicator = null;
+  let snapGuide = null;
+
+  const SNAP_DISTANCE_PX = 13;
+
   let baseImage = new Image();
   let imageSource = "";
   let lastReportedFrameHeight = 0;
+
+  function persistMode() {
+    try {
+      sessionStorage.setItem(MODE_KEY, mode);
+    } catch (_) {}
+  }
 
   function send(type) {
     sequence += 1;
@@ -173,8 +197,6 @@
       ? canvasWrap.getBoundingClientRect().height
       : canvas.getBoundingClientRect().height;
 
-    // Read the rendered height, not the intrinsic bitmap height.
-    // This keeps the Streamlit iframe correctly sized after resizing.
     const height = Math.ceil(toolbarHeight + wrapHeight + 18);
 
     if (Math.abs(height - lastReportedFrameHeight) < 2) return;
@@ -257,6 +279,98 @@
     );
   }
 
+  // Snap to existing wall endpoints.
+  function snapToEndpoint(point, excludeWallIndex = null) {
+    let best = null;
+    let bestDistance = SNAP_DISTANCE_PX;
+
+    walls.forEach((wall, index) => {
+      if (index === excludeWallIndex) return;
+
+      [[wall.x1, wall.y1], [wall.x2, wall.y2]].forEach(([x, y]) => {
+        const pixel = toPixel(x, y);
+        const distance = Math.hypot(
+          point.x - pixel.x,
+          point.y - pixel.y
+        );
+
+        if (distance <= bestDistance) {
+          bestDistance = distance;
+          best = {x, y, pixel};
+        }
+      });
+    });
+
+    if (best) {
+      snapIndicator = best.pixel;
+      return {x: best.x, y: best.y};
+    }
+
+    snapIndicator = null;
+    return toMeters(point.x, point.y);
+  }
+
+  // Endpoint snapping takes priority. Otherwise, snap horizontally
+  // or vertically to the starting point of the wall being drawn.
+  function snapForDrawing(point, anchor) {
+    const endpoint = snapToEndpoint(point);
+
+    if (snapIndicator) {
+      snapGuide = null;
+      return endpoint;
+    }
+
+    const anchorPixel = toPixel(anchor.x, anchor.y);
+
+    const horizontal =
+      Math.abs(point.y - anchorPixel.y) <= SNAP_DISTANCE_PX;
+
+    const vertical =
+      Math.abs(point.x - anchorPixel.x) <= SNAP_DISTANCE_PX;
+
+    if (horizontal && vertical) {
+      if (
+        Math.abs(point.x - anchorPixel.x) >=
+        Math.abs(point.y - anchorPixel.y)
+      ) {
+        snapGuide = {
+          axis: "horizontal",
+          coordinate: anchorPixel.y
+        };
+
+        return toMeters(point.x, anchorPixel.y);
+      }
+
+      snapGuide = {
+        axis: "vertical",
+        coordinate: anchorPixel.x
+      };
+
+      return toMeters(anchorPixel.x, point.y);
+    }
+
+    if (horizontal) {
+      snapGuide = {
+        axis: "horizontal",
+        coordinate: anchorPixel.y
+      };
+
+      return toMeters(point.x, anchorPixel.y);
+    }
+
+    if (vertical) {
+      snapGuide = {
+        axis: "vertical",
+        coordinate: anchorPixel.x
+      };
+
+      return toMeters(anchorPixel.x, point.y);
+    }
+
+    snapGuide = null;
+    return toMeters(point.x, point.y);
+  }
+
   function drawWall(wall, index) {
     const a = toPixel(wall.x1, wall.y1);
     const b = toPixel(wall.x2, wall.y2);
@@ -272,7 +386,6 @@
     const dx = b.x - a.x;
     const dy = b.y - a.y;
 
-    const lengthPx = Math.hypot(dx, dy);
     const lengthM = Math.hypot(
       wall.x2 - wall.x1,
       wall.y2 - wall.y1
@@ -375,7 +488,6 @@
       g.height / Math.max(args.room_height, 1e-9)
     );
 
-    // Keep router markers visually balanced in narrow/tall plans.
     return clamp(pixelsPerMeter * 0.36, 5, 10);
   }
 
@@ -451,6 +563,49 @@
 
       ctx.restore();
     }
+
+    if (snapGuide) {
+      const g = geometry();
+
+      ctx.save();
+      ctx.strokeStyle = "#0d9488";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+
+      if (snapGuide.axis === "horizontal") {
+        ctx.moveTo(g.left, snapGuide.coordinate);
+        ctx.lineTo(g.right, snapGuide.coordinate);
+      } else {
+        ctx.moveTo(snapGuide.coordinate, g.top);
+        ctx.lineTo(snapGuide.coordinate, g.bottom);
+      }
+
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (snapIndicator) {
+      ctx.save();
+
+      ctx.beginPath();
+      ctx.arc(
+        snapIndicator.x,
+        snapIndicator.y,
+        5,
+        0,
+        Math.PI * 2
+      );
+
+      ctx.fillStyle = "#0d9488";
+      ctx.fill();
+
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#fff";
+      ctx.stroke();
+
+      ctx.restore();
+    }
   }
 
   function pointFromEvent(event) {
@@ -482,15 +637,15 @@
     let bestDistance = 13;
 
     walls.forEach((wall, i) => {
-      const d = pointToSegmentDistance(
+      const distance = pointToSegmentDistance(
         point,
         toPixel(wall.x1, wall.y1),
         toPixel(wall.x2, wall.y2)
       );
 
-      if (d <= bestDistance) {
+      if (distance <= bestDistance) {
         best = i;
-        bestDistance = d;
+        bestDistance = distance;
       }
     });
 
@@ -518,16 +673,18 @@
         return;
       }
 
+      const start = snapToEndpoint(p);
+
       drawPreview = {
-        x1: m.x,
-        y1: m.y,
-        x2: m.x,
-        y2: m.y
+        x1: start.x,
+        y1: start.y,
+        x2: start.x,
+        y2: start.y
       };
 
       interaction = {
         kind: "draw",
-        start: m
+        start
       };
 
       draw();
@@ -563,7 +720,7 @@
         moved: false
       };
 
-      deleteButton.disabled = false;
+      updateButtons();
       draw();
       return;
     }
@@ -575,7 +732,7 @@
       moved: false
     };
 
-    deleteButton.disabled = true;
+    updateButtons();
     draw();
   }
 
@@ -599,8 +756,11 @@
     const m = toMeters(p.x, p.y);
 
     if (interaction.kind === "draw") {
-      drawPreview.x2 = m.x;
-      drawPreview.y2 = m.y;
+      const end = snapForDrawing(p, interaction.start);
+
+      drawPreview.x2 = end.x;
+      drawPreview.y2 = end.y;
+
       draw();
       return;
     }
@@ -628,16 +788,17 @@
       let dx = m.x - interaction.start.x;
       let dy = m.y - interaction.start.y;
 
-      const minDx = -Math.min(original.x1, original.x2);
-      const maxDx =
-        args.room_width - Math.max(original.x1, original.x2);
+      dx = clamp(
+        dx,
+        -Math.min(original.x1, original.x2),
+        args.room_width - Math.max(original.x1, original.x2)
+      );
 
-      const minDy = -Math.min(original.y1, original.y2);
-      const maxDy =
-        args.room_height - Math.max(original.y1, original.y2);
-
-      dx = clamp(dx, minDx, maxDx);
-      dy = clamp(dy, minDy, maxDy);
+      dy = clamp(
+        dy,
+        -Math.min(original.y1, original.y2),
+        args.room_height - Math.max(original.y1, original.y2)
+      );
 
       walls[i] = {
         ...original,
@@ -667,8 +828,8 @@
     interaction = null;
 
     if (finished.kind === "draw") {
-      const pointerPoint = pointFromEvent(event);
-      const end = toMeters(pointerPoint.x, pointerPoint.y);
+      const p = pointFromEvent(event);
+      const end = snapForDrawing(p, finished.start);
 
       const length = Math.hypot(
         end.x - finished.start.x,
@@ -676,6 +837,8 @@
       );
 
       drawPreview = null;
+      snapIndicator = null;
+      snapGuide = null;
 
       if (length >= 0.2) {
         walls.push({
@@ -691,8 +854,8 @@
         });
 
         selectedWall = walls.length - 1;
-        mode = "select";
 
+        // Do not switch back to select mode after drawing a wall.
         updateButtons();
         draw();
         send("change");
@@ -702,6 +865,9 @@
       draw();
       return;
     }
+
+    snapIndicator = null;
+    snapGuide = null;
 
     if (finished.kind === "router" && finished.moved) {
       draw();
@@ -726,6 +892,8 @@
   }
 
   function updateButtons() {
+    persistMode();
+
     selectButton.classList.toggle(
       "active",
       mode === "select"
@@ -742,13 +910,15 @@
       selectedWall >= walls.length;
 
     hint.textContent = mode === "draw"
-      ? "Drag from one point to another to add a wall. New walls start as drywall."
+      ? "Drag to add walls. Endpoint and horizontal/vertical alignment snapping are active."
       : "Click a wall to edit it. Drag a wall or router to move it.";
   }
 
   selectButton.addEventListener("click", () => {
     mode = "select";
     drawPreview = null;
+    snapIndicator = null;
+    snapGuide = null;
 
     updateButtons();
     draw();
@@ -758,6 +928,8 @@
     mode = "draw";
     selectedWall = null;
     drawPreview = null;
+    snapIndicator = null;
+    snapGuide = null;
 
     updateButtons();
     draw();
@@ -830,8 +1002,6 @@
     requestAnimationFrame(setFrameHeight);
   }
 
-  // Keep the iframe height synchronized when the Streamlit column
-  // or browser viewport changes size.
   const editorRoot = document.querySelector(".editor");
 
   if (
