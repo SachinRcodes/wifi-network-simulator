@@ -1,8 +1,11 @@
+
 """Streamlit custom component for the Wi-Fi floor-plan editor."""
+
 from pathlib import Path
 import streamlit.components.v1 as components
 
-_COMPONENT_DIR = Path(__file__).parent / "frontend"
+_COMPONENT_DIR = (Path(__file__).resolve().parent / "frontend").resolve()
+
 _floorplan_component = components.declare_component(
     "wifi_floorplan_editor",
     path=str(_COMPONENT_DIR),
@@ -26,7 +29,6 @@ def floorplan_editor(
     selected_wall=None,
     key="wifi-floorplan-editor",
 ):
-    """Render the editor and return the most recent frontend interaction."""
     return _floorplan_component(
         walls=walls,
         routers=routers,
