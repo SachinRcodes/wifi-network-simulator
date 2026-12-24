@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import streamlit as st
 from matplotlib.patches import Rectangle
+from matplotlib.ticker import FuncFormatter
 
 from floorplan_component import floorplan_editor
 
@@ -454,14 +455,44 @@ def summarize_signal(signal_grid, threshold_dbm, X, Y, crossing_grids=None):
 
 def make_floorplan_image(signal_grid, X, Y, walls, room_width, room_height,
                          threshold_dbm, selected_wall_index=None, floorplan_image=None):
-    max_width, max_height = 800, 600
-    scale = min(max_width / room_width, max_height / room_height)
-    canvas_width = max(1, int(room_width * scale))
-    canvas_height = max(1, int(room_height * scale))
-    plot_left, plot_right, plot_bottom, plot_top = 0.11, 0.93, 0.12, 0.88
+    """Render a responsive editor background with a true-to-scale floor-plan area.
 
-    fig = plt.figure(figsize=(canvas_width / 100, canvas_height / 100), dpi=100)
-    ax = fig.add_axes([plot_left, plot_bottom, plot_right - plot_left, plot_top - plot_bottom])
+    The outer image has a stable aspect ratio so the browser canvas and iframe do
+    not collapse for very wide or tall buildings. The inner plotting rectangle
+    preserves the actual room width:height ratio and is centered in the image.
+    """
+    canvas_width, canvas_height = 960, 640
+
+    # Reserve enough fixed room for axis labels and tick labels. Fit the room
+    # inside this area without distorting its physical aspect ratio.
+    margin_left_px = 112.0
+    margin_right_px = 30.0
+    margin_bottom_px = 78.0
+    margin_top_px = 28.0
+    available_width_px = canvas_width - margin_left_px - margin_right_px
+    available_height_px = canvas_height - margin_bottom_px - margin_top_px
+
+    room_width = max(float(room_width), 1e-6)
+    room_height = max(float(room_height), 1e-6)
+    scale = min(available_width_px / room_width, available_height_px / room_height)
+    plot_width_px = room_width * scale
+    plot_height_px = room_height * scale
+
+    # Center the actual room plot in the available plotting region.
+    plot_left_px = margin_left_px + (available_width_px - plot_width_px) / 2.0
+    plot_bottom_px = margin_bottom_px + (available_height_px - plot_height_px) / 2.0
+    plot_left = plot_left_px / canvas_width
+    plot_right = (plot_left_px + plot_width_px) / canvas_width
+    plot_bottom = plot_bottom_px / canvas_height
+    plot_top = (plot_bottom_px + plot_height_px) / canvas_height
+
+    fig = plt.figure(figsize=(canvas_width / 100.0, canvas_height / 100.0), dpi=100)
+    fig.patch.set_facecolor("white")
+    ax = fig.add_axes([
+        plot_left, plot_bottom,
+        plot_right - plot_left, plot_top - plot_bottom,
+    ])
+
     if floorplan_image is not None:
         ax.imshow(
             floorplan_image, extent=[0, room_width, 0, room_height],
@@ -484,31 +515,57 @@ def make_floorplan_image(signal_grid, X, Y, walls, room_width, room_height,
         if wall["door_enabled"]:
             length = max(float(np.hypot(x2 - x1, y2 - y1)), 1e-9)
             half = wall["door_width"] / length / 2.0
-            start = max(0.0, wall["door_center"] - half)
-            end = min(1.0, wall["door_center"] + half)
-            if start > 0:
-                ax.plot([x1, x1 + start * (x2 - x1)], [y1, y1 + start * (y2 - y1)],
-                        color=color, linewidth=linewidth, solid_capstyle="butt", zorder=5)
-            if end < 1:
-                ax.plot([x1 + end * (x2 - x1), x2], [y1 + end * (y2 - y1), y2],
-                        color=color, linewidth=linewidth, solid_capstyle="butt", zorder=5)
+            opening_start = max(0.0, wall["door_center"] - half)
+            opening_end = min(1.0, wall["door_center"] + half)
+            if opening_start > 0:
+                ax.plot(
+                    [x1, x1 + opening_start * (x2 - x1)],
+                    [y1, y1 + opening_start * (y2 - y1)],
+                    color=color, linewidth=linewidth, solid_capstyle="butt", zorder=5,
+                )
+            if opening_end < 1:
+                ax.plot(
+                    [x1 + opening_end * (x2 - x1), x2],
+                    [y1 + opening_end * (y2 - y1), y2],
+                    color=color, linewidth=linewidth, solid_capstyle="butt", zorder=5,
+                )
         else:
-            ax.plot([x1, x2], [y1, y2], color=color, linewidth=linewidth,
-                    solid_capstyle="butt", zorder=5)
+            ax.plot(
+                [x1, x2], [y1, y2], color=color, linewidth=linewidth,
+                solid_capstyle="butt", zorder=5,
+            )
 
-    ax.add_patch(Rectangle((0, 0), room_width, room_height, fill=False,
-                           edgecolor="black", linewidth=2.5, zorder=7))
+    ax.add_patch(Rectangle(
+        (0, 0), room_width, room_height, fill=False,
+        edgecolor="black", linewidth=2.5, zorder=7,
+    ))
     ax.set_xlim(0, room_width)
     ax.set_ylim(0, room_height)
-    ax.set_xticks(np.arange(0, room_width + 0.01, max(1, int(room_width / 10))))
-    ax.set_yticks(np.arange(0, room_height + 0.01, max(1, int(room_height / 10))))
-    ax.tick_params(axis="both", which="both", direction="out", top=True, right=True,
-                   labeltop=True, labelright=True, labelsize=7)
-    ax.set_xlabel("X position (meters)", fontsize=8)
-    ax.set_ylabel("Y position (meters)", fontsize=8)
+    # Match the axes box to the room's real aspect ratio. The editor uses the
+    # same plot bounds when converting pointer pixels into room coordinates.
+    ax.set_aspect("equal", adjustable="box")
+
+    # Avoid crowded tick labels when one dimension is extremely narrow.
+    x_tick_count = int(np.clip(plot_width_px // 105.0 + 1, 2, 9))
+    y_tick_count = int(np.clip(plot_height_px // 90.0 + 1, 2, 7))
+    ax.set_xticks(np.linspace(0.0, room_width, x_tick_count))
+    ax.set_yticks(np.linspace(0.0, room_height, y_tick_count))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _position: f"{value:g}"))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _position: f"{value:g}"))
+    ax.tick_params(
+        axis="x", which="major", direction="out", bottom=True, top=True,
+        labelbottom=True, labeltop=False, labelsize=8, pad=5,
+    )
+    ax.tick_params(
+        axis="y", which="major", direction="out", left=True, right=True,
+        labelleft=True, labelright=False, labelsize=8, pad=5,
+    )
+    ax.set_xlabel("X position (meters)", fontsize=9, labelpad=8)
+    ax.set_ylabel("Y position (meters)", fontsize=9, labelpad=9)
     ax.grid(False)
+
     image_buffer = BytesIO()
-    fig.savefig(image_buffer, format="png", dpi=100, pad_inches=0)
+    fig.savefig(image_buffer, format="png", dpi=100, pad_inches=0, facecolor="white")
     plt.close(fig)
     return base64.b64encode(image_buffer.getvalue()).decode("ascii"), canvas_width, canvas_height, (
         plot_left, plot_right, plot_bottom, plot_top
@@ -942,14 +999,6 @@ with st.sidebar:
                 st.session_state.pop(widget_key, None)
             st.rerun()
 
-    with st.expander("Optional uploaded floor-plan image", expanded=False):
-        uploaded_floorplan = st.file_uploader(
-            "Upload a floor plan image", type=["png", "jpg", "jpeg"],
-            key="uploaded_floorplan_image",
-            help="The image is stretched to the current room dimensions and shown beneath the heatmap. Set the room dimensions to match the plan and trace walls manually.",
-        )
-        st.caption("This is a visual underlay, not automatic blueprint recognition or scale calibration. The file is uploaded to the Streamlit app session, but this code does not send it to a separate image-recognition service.")
-
     with st.expander("Building dimensions", expanded=True):
         room_width = st.slider(
             "Building width (meters)", 5.0, 50.0,
@@ -1013,19 +1062,6 @@ with st.sidebar:
         live_shadowing_sd = st.slider("Live shadowing standard deviation (dB)", 0.0, 10.0, 4.0, 0.5)
         live_shadowing_seed = st.number_input("Live shadowing seed", min_value=0, max_value=999999,
                                                value=42, step=1)
-
-floorplan_underlay = None
-if uploaded_floorplan is not None:
-    try:
-        if int(getattr(uploaded_floorplan, "size", 0)) > 10 * 1024 * 1024:
-            raise ValueError("Please use a floor-plan image smaller than 10 MB.")
-        uploaded_floorplan.seek(0)
-        with Image.open(uploaded_floorplan) as source_image:
-            source_image = source_image.convert("RGB")
-            source_image.thumbnail((2200, 2200))
-            floorplan_underlay = np.asarray(source_image)
-    except Exception as exc:
-        st.sidebar.error(f"Could not read the uploaded floor plan: {exc}")
 
 noise_floor_dbm, thermal_noise_dbm = calculate_noise_floor_dbm(
     bandwidth_mhz, noise_figure_db, temperature_k
@@ -1186,6 +1222,33 @@ with st.sidebar:
                 f"{info['loss_db_per_reference_thickness']:.0f} dB at {info['reference_thickness_m']:.2f} m",
                 unsafe_allow_html=True,
             )
+
+with st.sidebar:
+    st.divider()
+    with st.expander("Optional floor-plan image underlay", expanded=False):
+        uploaded_floorplan = st.file_uploader(
+            "Upload a reference floor-plan image", type=["png", "jpg", "jpeg"],
+            key="uploaded_floorplan_image",
+            help="Optional visual reference only. It does not automatically detect walls or calibrate scale.",
+        )
+        st.caption(
+            "Advanced option: displays your image beneath the signal heatmap. "
+            "Match the room dimensions manually and trace walls in the editor. "
+            "The image is used in this app session only."
+        )
+
+floorplan_underlay = None
+if uploaded_floorplan is not None:
+    try:
+        if int(getattr(uploaded_floorplan, "size", 0)) > 10 * 1024 * 1024:
+            raise ValueError("Please use a floor-plan image smaller than 10 MB.")
+        uploaded_floorplan.seek(0)
+        with Image.open(uploaded_floorplan) as source_image:
+            source_image = source_image.convert("RGB")
+            source_image.thumbnail((2200, 2200))
+            floorplan_underlay = np.asarray(source_image)
+    except Exception as exc:
+        st.sidebar.error(f"Could not read the uploaded floor plan: {exc}")
 
 # ============================================================
 # LIVE PROPAGATION MODEL
@@ -1493,26 +1556,32 @@ with tab_optimizer:
         "Also optimize channel assignments after placement", value=True,
         key="optimize_channels_too",
     )
-    robust_optimizer_enabled = st.checkbox(
-        "Evaluate candidate placements across random shadowing realizations",
-        value=False, key="robust_optimizer_enabled",
-        help="Uses the same pre-generated shadowing scenarios for every candidate so layouts are compared fairly. It is slower than deterministic optimization.",
-    )
-    robust_controls = st.columns(2)
-    with robust_controls[0]:
-        robust_optimizer_trials = st.slider(
-            "Shadowing scenarios", 3, 8, 5, 1,
-            disabled=not robust_optimizer_enabled, key="robust_optimizer_trials",
+    with st.expander("Advanced: shadowing-aware placement", expanded=False):
+        st.caption(
+            "This changes how the optimizer chooses router positions by scoring each "
+            "candidate across several fixed shadowing scenarios. The separate "
+            "Robustness testing tab evaluates a chosen layout; it does not search for positions."
         )
-    with robust_controls[1]:
-        robust_optimizer_sd = st.slider(
-            "Shadowing SD (dB)", 0.0, 10.0, 4.0, 0.5,
-            disabled=not robust_optimizer_enabled, key="robust_optimizer_sd",
+        robust_optimizer_enabled = st.checkbox(
+            "Use multiple shadowing scenarios during placement",
+            value=False, key="robust_optimizer_enabled",
+            help="Every candidate is evaluated against the same generated scenarios for a fair comparison. This is slower than deterministic optimization.",
         )
-    robust_optimizer_seed = st.number_input(
-        "Robust optimizer seed", min_value=0, max_value=999999, value=2026, step=1,
-        disabled=not robust_optimizer_enabled, key="robust_optimizer_seed",
-    )
+        robust_controls = st.columns(2)
+        with robust_controls[0]:
+            robust_optimizer_trials = st.slider(
+                "Shadowing scenarios", 3, 8, 5, 1,
+                disabled=not robust_optimizer_enabled, key="robust_optimizer_trials",
+            )
+        with robust_controls[1]:
+            robust_optimizer_sd = st.slider(
+                "Shadowing SD (dB)", 0.0, 10.0, 4.0, 0.5,
+                disabled=not robust_optimizer_enabled, key="robust_optimizer_sd",
+            )
+        robust_optimizer_seed = st.number_input(
+            "Shadowing scenario seed", min_value=0, max_value=999999, value=2026, step=1,
+            disabled=not robust_optimizer_enabled, key="robust_optimizer_seed",
+        )
 
     settings_col1, settings_col2 = st.columns(2)
     with settings_col1:
@@ -1672,6 +1741,11 @@ with tab_optimizer:
 
 with tab_validation:
     st.subheader("Statistical robustness testing")
+    st.caption(
+        "This tab evaluates a selected router layout across random trials; it does not "
+        "move routers. After using shadowing-aware optimization, use a different random "
+        "seed here to measure performance on independent shadowing scenarios."
+    )
     spatial_description = (
         f"Gaussian-smoothed fields (sigma = {shadowing_smoothing_sigma_m:.2f} m)"
         if shadowing_spatial_mode == "Gaussian-smoothed (spatially correlated)"
@@ -1689,8 +1763,9 @@ with tab_validation:
         validation_sd = st.slider("Shadowing standard deviation (dB)", 0.0, 10.0, 4.0, 0.5,
                                   key="validation_sd")
     with validation_cols[2]:
-        validation_seed = st.number_input("Random seed", min_value=0, max_value=999999,
-                                           value=2026, step=1, key="validation_seed")
+        validation_seed = st.number_input("Independent validation seed", min_value=0, max_value=999999,
+                                           value=2027, step=1, key="validation_seed",
+                                           help="Use a different seed from the robust optimizer so these trials provide an independent check.")
     if st.button("Run robustness trials", type="primary", key="run_validation"):
         with st.spinner(f"Running {validation_trials} trials for 1, 2, and 3 routers…"):
             comparisons = {}
