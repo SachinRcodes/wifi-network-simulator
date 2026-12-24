@@ -4,62 +4,128 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
-    :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    :root {
+      color-scheme: light;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system,
+        BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
     * { box-sizing: border-box; }
-    body { margin: 0; background: transparent; color: #172033; }
+
+    body {
+      margin: 0;
+      background: transparent;
+      color: #172033;
+    }
+
     .editor { width: 100%; }
+
     .toolbar {
-      min-height: 44px; display: flex; align-items: center; gap: 7px;
-      padding: 3px 0 9px; flex-wrap: wrap;
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 0 9px;
+      flex-wrap: wrap;
     }
+
     button {
-      border: 1px solid #d5dce7; border-radius: 8px; background: #fff;
-      color: #243247; padding: 7px 11px; font-size: 12px; font-weight: 650;
-      cursor: pointer; transition: background .12s ease, border-color .12s ease;
+      border: 1px solid #d5dce7;
+      border-radius: 8px;
+      background: #fff;
+      color: #243247;
+      padding: 7px 11px;
+      font-size: 12px;
+      font-weight: 650;
+      cursor: pointer;
+      transition: background .12s ease, border-color .12s ease;
     }
-    button:hover:not(:disabled) { background: #f3f6fa; border-color: #aebbd0; }
-    button.active { background: #eaf2ff; border-color: #4b83d2; color: #174f9c; }
+
+    button:hover {
+      background: #f3f6fa;
+      border-color: #aebbd0;
+    }
+
+    button.active {
+      background: #eaf2ff;
+      border-color: #4b83d2;
+      color: #174f9c;
+    }
+
     button.danger { color: #a52b35; }
-    button:disabled { opacity: .42; cursor: not-allowed; }
-    .toolbar-divider { width: 1px; height: 24px; background: #dce2eb; margin: 0 2px; }
-    .hint { margin-left: auto; color: #68758a; font-size: 11px; line-height: 1.4; }
+
+    button:disabled {
+      opacity: .42;
+      cursor: not-allowed;
+    }
+
+    .hint {
+      margin-left: auto;
+      color: #68758a;
+      font-size: 11px;
+    }
+
     .canvas-wrap {
-      width: 100%; overflow: hidden; border: 1px solid #d9e0ea;
-      border-radius: 10px; background: #fff; line-height: 0;
+      width: 100%;
+      overflow: hidden;
+      border: 1px solid #d9e0ea;
+      border-radius: 10px;
+      background: #fff;
+      line-height: 0;
       box-shadow: 0 1px 3px rgba(18, 35, 60, .06);
     }
-    canvas { display: block; max-width: 100%; height: auto; touch-action: none; cursor: crosshair; outline: none; }
+
+    canvas {
+      display: block;
+      max-width: 100%;
+      height: auto;
+      touch-action: none;
+      cursor: crosshair;
+    }
+
     @media (max-width: 560px) {
-      .hint { flex-basis: 100%; margin-left: 0; }
+      .hint {
+        flex-basis: 100%;
+        margin-left: 0;
+      }
+
       button { padding: 7px 9px; }
     }
   </style>
 </head>
+
 <body>
   <div class="editor">
     <div class="toolbar">
-      <button id="selectMode" class="active" type="button" title="Select and move objects (Esc)">↖ Select / Move</button>
-      <button id="drawMode" type="button" title="Draw consecutive wall segments">╱ Draw wall</button>
-      <span class="toolbar-divider" aria-hidden="true"></span>
-      <button id="undoAction" type="button" title="Undo (Ctrl/Cmd+Z)" disabled>↶ Undo</button>
-      <button id="redoAction" type="button" title="Redo (Ctrl/Cmd+Shift+Z)" disabled>↷ Redo</button>
-      <span class="toolbar-divider" aria-hidden="true"></span>
-      <button id="deleteWall" class="danger" type="button" disabled title="Delete selected wall (Delete)">Delete selected</button>
-      <span class="hint" id="hint">Select a wall, then drag its end handles to reshape it. Drag a wall or router to move it.</span>
+      <button id="selectMode" class="active" type="button">
+        ↖ Select / Move
+      </button>
+
+      <button id="drawMode" type="button">
+        ╱ Draw wall
+      </button>
+
+      <button id="deleteWall" class="danger" type="button" disabled>
+        Delete selected
+      </button>
+
+      <span class="hint" id="hint">
+        Click a wall to edit it. Drag a router or wall to move it.
+      </span>
     </div>
-    <div class="canvas-wrap"><canvas id="plan" tabindex="0" aria-label="Interactive floor plan editor"></canvas></div>
+
+    <div class="canvas-wrap">
+      <canvas id="plan"></canvas>
+    </div>
   </div>
 
 <script>
 (() => {
-  "use strict";
-
   const canvas = document.getElementById("plan");
   const ctx = canvas.getContext("2d");
+
   const selectButton = document.getElementById("selectMode");
   const drawButton = document.getElementById("drawMode");
-  const undoButton = document.getElementById("undoAction");
-  const redoButton = document.getElementById("redoAction");
   const deleteButton = document.getElementById("deleteWall");
   const hint = document.getElementById("hint");
 
@@ -70,82 +136,23 @@
   let mode = "select";
   let interaction = null;
   let drawPreview = null;
-  let snapIndicator = null;
   let sequence = 0;
+
   let baseImage = new Image();
   let imageSource = "";
-  let cssWidth = 800;
-  let cssHeight = 600;
-
-  const undoStack = [];
-  const redoStack = [];
-  const HISTORY_LIMIT = 100;
-  const SNAP_DISTANCE_PX = 13;
-  const HANDLE_RADIUS = 8;
-
-  function cloneState(state = null) {
-    const source = state || {walls, routers, selectedWall};
-    return {
-      walls: (source.walls || []).map(w => ({...w})),
-      routers: (source.routers || []).map(p => [Number(p[0]), Number(p[1])]),
-      selectedWall: Number.isInteger(source.selectedWall) ? source.selectedWall : null
-    };
-  }
-
-  function stateGeometrySignature(wallList = walls, routerList = routers) {
-    return JSON.stringify({walls: wallList, routers: routerList});
-  }
-
-  function pushUndo(snapshot = null) {
-    const value = cloneState(snapshot);
-    const previous = undoStack.length ? undoStack[undoStack.length - 1] : null;
-    if (previous && stateGeometrySignature(previous.walls, previous.routers) ===
-                    stateGeometrySignature(value.walls, value.routers)) return;
-    undoStack.push(value);
-    if (undoStack.length > HISTORY_LIMIT) undoStack.shift();
-    redoStack.length = 0;
-    updateButtons();
-  }
-
-  function restoreState(state) {
-    walls = state.walls.map(w => ({...w}));
-    routers = state.routers.map(p => [p[0], p[1]]);
-    selectedWall = Number.isInteger(state.selectedWall) &&
-      state.selectedWall >= 0 && state.selectedWall < walls.length
-      ? state.selectedWall : null;
-    interaction = null;
-    drawPreview = null;
-    snapIndicator = null;
-    updateButtons();
-    draw();
-  }
-
-  function undo() {
-    if (!undoStack.length) return;
-    redoStack.push(cloneState());
-    const previous = undoStack.pop();
-    restoreState(previous);
-    send("change");
-  }
-
-  function redo() {
-    if (!redoStack.length) return;
-    undoStack.push(cloneState());
-    const next = redoStack.pop();
-    restoreState(next);
-    updateButtons();
-    send("change");
-  }
+  let lastReportedFrameHeight = 0;
 
   function send(type) {
     sequence += 1;
+
     const value = {
       type,
-      seq: Date.now() * 100 + sequence,
+      seq: Date.now() * 10000 + sequence,
       selected_wall: selectedWall,
       walls: walls.map(w => ({...w})),
       routers: routers.map(p => [p[0], p[1]])
     };
+
     window.parent.postMessage({
       isStreamlitMessage: true,
       type: "streamlit:setComponentValue",
@@ -155,8 +162,25 @@
   }
 
   function setFrameHeight() {
-    const toolbarHeight = document.querySelector(".toolbar").getBoundingClientRect().height;
-    const height = Math.ceil(toolbarHeight + cssHeight + 12);
+    const toolbar = document.querySelector(".toolbar");
+    const canvasWrap = document.querySelector(".canvas-wrap");
+
+    const toolbarHeight = toolbar
+      ? toolbar.getBoundingClientRect().height
+      : 0;
+
+    const wrapHeight = canvasWrap
+      ? canvasWrap.getBoundingClientRect().height
+      : canvas.getBoundingClientRect().height;
+
+    // Read the rendered height, not the intrinsic bitmap height.
+    // This keeps the Streamlit iframe correctly sized after resizing.
+    const height = Math.ceil(toolbarHeight + wrapHeight + 18);
+
+    if (Math.abs(height - lastReportedFrameHeight) < 2) return;
+
+    lastReportedFrameHeight = height;
+
     window.parent.postMessage({
       isStreamlitMessage: true,
       type: "streamlit:setFrameHeight",
@@ -167,15 +191,27 @@
   function geometry() {
     const left = args.plot_left * args.canvas_width;
     const right = args.plot_right * args.canvas_width;
+
     const top = (1 - args.plot_top) * args.canvas_height;
     const bottom = (1 - args.plot_bottom) * args.canvas_height;
-    return {left, right, top, bottom, width: right-left, height: bottom-top};
+
+    return {
+      left,
+      right,
+      top,
+      bottom,
+      width: right - left,
+      height: bottom - top
+    };
   }
 
-  function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
 
   function toPixel(x, y) {
     const g = geometry();
+
     return {
       x: g.left + (x / args.room_width) * g.width,
       y: g.bottom - (y / args.room_height) * g.height
@@ -184,201 +220,242 @@
 
   function toMeters(px, py) {
     const g = geometry();
+
     return {
-      x: clamp((px-g.left) / g.width * args.room_width, 0, args.room_width),
-      y: clamp((g.bottom-py) / g.height * args.room_height, 0, args.room_height)
+      x: clamp(
+        (px - g.left) / g.width * args.room_width,
+        0,
+        args.room_width
+      ),
+      y: clamp(
+        (g.bottom - py) / g.height * args.room_height,
+        0,
+        args.room_height
+      )
     };
   }
 
   function pointToSegmentDistance(p, a, b) {
-    const dx = b.x-a.x, dy = b.y-a.y;
-    const length2 = dx*dx + dy*dy;
-    if (length2 < 1e-8) return Math.hypot(p.x-a.x, p.y-a.y);
-    const t = clamp(((p.x-a.x)*dx + (p.y-a.y)*dy) / length2, 0, 1);
-    return Math.hypot(p.x-(a.x+t*dx), p.y-(a.y+t*dy));
-  }
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
 
-  function wallLength(wall) {
-    return Math.hypot(wall.x2-wall.x1, wall.y2-wall.y1);
-  }
+    const length2 = dx * dx + dy * dy;
 
-  function wallPoint(wall, t) {
-    return {
-      x: wall.x1 + (wall.x2-wall.x1)*t,
-      y: wall.y1 + (wall.y2-wall.y1)*t
-    };
-  }
-
-  function projectToWall(point, wall) {
-    const dx = wall.x2-wall.x1;
-    const dy = wall.y2-wall.y1;
-    const length2 = dx*dx + dy*dy;
-    if (length2 < 1e-10) return 0.5;
-    return clamp(((point.x-wall.x1)*dx + (point.y-wall.y1)*dy) / length2, 0, 1);
-  }
-
-  function normalizeDoorForWall(wall) {
-    const length = wallLength(wall);
-    if (!wall.door_enabled || length < 1e-8) {
-      wall.door_width = length < 1e-8 ? 0 : Math.min(Number(wall.door_width || 0), length);
-      wall.door_center = 0.5;
-      return;
+    if (length2 < 1e-8) {
+      return Math.hypot(p.x - a.x, p.y - a.y);
     }
-    wall.door_width = clamp(Number(wall.door_width || 0), Math.min(0.1, length), length);
-    const halfFraction = wall.door_width / (2*length);
-    wall.door_center = clamp(Number(wall.door_center ?? 0.5), halfFraction, 1-halfFraction);
-  }
 
-  // Snap a point to the closest endpoint of another wall when it is nearby.
-  // excludeWallIndex is used while reshaping one wall so it cannot snap to itself.
-  function snapToEndpoint(point, excludeWallIndex = null) {
-    let best = null;
-    let bestDistance = SNAP_DISTANCE_PX;
-    walls.forEach((wall, index) => {
-      if (index === excludeWallIndex) return;
-      [[wall.x1, wall.y1], [wall.x2, wall.y2]].forEach(endpoint => {
-        const pixel = toPixel(endpoint[0], endpoint[1]);
-        const pointerPixel = toPixel(point.x, point.y);
-        const distance = Math.hypot(pointerPixel.x-pixel.x, pointerPixel.y-pixel.y);
-        if (distance <= bestDistance) {
-          bestDistance = distance;
-          best = {x: endpoint[0], y: endpoint[1]};
-        }
-      });
-    });
-    if (best) {
-      snapIndicator = toPixel(best.x, best.y);
-      return best;
-    }
-    snapIndicator = null;
-    return {
-      x: clamp(point.x, 0, args.room_width),
-      y: clamp(point.y, 0, args.room_height)
-    };
-  }
+    const t = clamp(
+      ((p.x - a.x) * dx + (p.y - a.y) * dy) / length2,
+      0,
+      1
+    );
 
-  function drawHandle(point, fill, stroke = "#ffffff", radius = HANDLE_RADIUS) {
-    const p = toPixel(point.x, point.y);
-    ctx.save();
-    ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, Math.PI*2);
-    ctx.fillStyle = fill; ctx.fill();
-    ctx.lineWidth = 2.2; ctx.strokeStyle = stroke; ctx.stroke();
-    ctx.restore();
+    return Math.hypot(
+      p.x - (a.x + t * dx),
+      p.y - (a.y + t * dy)
+    );
   }
 
   function drawWall(wall, index) {
     const a = toPixel(wall.x1, wall.y1);
     const b = toPixel(wall.x2, wall.y2);
-    const material = args.materials[wall.material] || args.materials.Drywall;
-    const thickness = Math.max(2, Math.min(9, Number(wall.thickness || 0.15) * 22));
-    const dx = b.x-a.x, dy = b.y-a.y;
-    const lengthM = wallLength(wall);
-    const doorEnabled = Boolean(wall.door_enabled && lengthM > 0);
-    const half = doorEnabled ? Math.min(0.5, Math.max(0, Number(wall.door_width || 0) / lengthM / 2)) : 0;
-    const center = clamp(Number(wall.door_center ?? 0.5), half, 1-half);
-    const start = doorEnabled ? clamp(center-half, 0, 1) : 0;
-    const end = doorEnabled ? clamp(center+half, 0, 1) : 0;
+
+    const material =
+      args.materials[wall.material] || args.materials.Drywall;
+
+    const thickness = Math.max(
+      2,
+      Math.min(9, Number(wall.thickness || 0.15) * 22)
+    );
+
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+
+    const lengthPx = Math.hypot(dx, dy);
+    const lengthM = Math.hypot(
+      wall.x2 - wall.x1,
+      wall.y2 - wall.y1
+    );
 
     if (index === selectedWall) {
       ctx.save();
-      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-      ctx.strokeStyle = "rgba(255,255,255,.96)"; ctx.lineWidth = thickness + 8;
-      ctx.lineCap = "round"; ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-      ctx.strokeStyle = "#1559b7"; ctx.lineWidth = thickness + 4;
-      ctx.setLineDash([6, 4]); ctx.lineCap = "round"; ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.strokeStyle = "rgba(255,255,255,.95)";
+      ctx.lineWidth = thickness + 8;
+      ctx.lineCap = "round";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.strokeStyle = "#1559b7";
+      ctx.lineWidth = thickness + 4;
+      ctx.setLineDash([6, 4]);
+      ctx.lineCap = "round";
+      ctx.stroke();
+
       ctx.restore();
     }
 
     ctx.save();
+
     ctx.beginPath();
     ctx.strokeStyle = material.color || "#D6A23A";
     ctx.lineWidth = thickness;
     ctx.lineCap = "butt";
-    if (doorEnabled) {
-      if (start > 0.001) {
+
+    if (wall.door_enabled && lengthM > 0) {
+      const half = Math.max(
+        0,
+        Number(wall.door_width || 0) / lengthM / 2
+      );
+
+      const start = clamp(
+        Number(wall.door_center || 0.5) - half,
+        0,
+        1
+      );
+
+      const end = clamp(
+        Number(wall.door_center || 0.5) + half,
+        0,
+        1
+      );
+
+      if (start > 0) {
         ctx.moveTo(a.x, a.y);
-        ctx.lineTo(a.x + dx*start, a.y + dy*start);
+        ctx.lineTo(
+          a.x + dx * start,
+          a.y + dy * start
+        );
       }
-      if (end < 0.999) {
-        ctx.moveTo(a.x + dx*end, a.y + dy*end);
+
+      if (end < 1) {
+        ctx.moveTo(
+          a.x + dx * end,
+          a.y + dy * end
+        );
+
         ctx.lineTo(b.x, b.y);
       }
+
       ctx.stroke();
 
-      // A dashed center line makes the opening visible over either heatmap color.
-      const openingStartPoint = wallPoint(wall, start);
-      const openingEndPoint = wallPoint(wall, end);
-      const openA = toPixel(openingStartPoint.x, openingStartPoint.y);
-      const openB = toPixel(openingEndPoint.x, openingEndPoint.y);
-      ctx.beginPath(); ctx.moveTo(openA.x, openA.y); ctx.lineTo(openB.x, openB.y);
-      ctx.strokeStyle = "rgba(255,255,255,.95)";
-      ctx.lineWidth = Math.max(2, thickness * 0.72);
-      ctx.setLineDash([3, 3]); ctx.stroke();
-      ctx.setLineDash([]);
+      const mid = (start + end) / 2;
+      const mx = a.x + dx * mid;
+      const my = a.y + dy * mid;
+
+      ctx.beginPath();
+      ctx.arc(mx, my, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff";
+      ctx.fill();
+
+      ctx.strokeStyle = "#263247";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
     } else {
-      ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
     }
+
     ctx.restore();
+  }
 
-    if (index === selectedWall) {
-      // Endpoint handles reshape the wall.
-      drawHandle({x: wall.x1, y: wall.y1}, "#1559b7", "#ffffff", 7.5);
-      drawHandle({x: wall.x2, y: wall.y2}, "#1559b7", "#ffffff", 7.5);
+  function routerMarkerRadius() {
+    const g = geometry();
 
-      // When enabled, the center handle moves the opening and edge handles resize it.
-      if (doorEnabled && end > start) {
-        drawHandle(wallPoint(wall, center), "#0f766e", "#ffffff", 7.5);
-        drawHandle(wallPoint(wall, start), "#f59e0b", "#ffffff", 6.5);
-        drawHandle(wallPoint(wall, end), "#f59e0b", "#ffffff", 6.5);
-      }
-    }
+    const pixelsPerMeter = Math.min(
+      g.width / Math.max(args.room_width, 1e-9),
+      g.height / Math.max(args.room_height, 1e-9)
+    );
+
+    // Keep router markers visually balanced in narrow/tall plans.
+    return clamp(pixelsPerMeter * 0.36, 5, 10);
   }
 
   function drawRouter(position, index) {
     const p = toPixel(position[0], position[1]);
+    const radius = routerMarkerRadius();
+
     ctx.save();
-    ctx.beginPath(); ctx.arc(p.x, p.y, 10, 0, Math.PI*2);
-    ctx.fillStyle = "#1769c2"; ctx.fill();
-    ctx.lineWidth = 2.5; ctx.strokeStyle = "#fff"; ctx.stroke();
-    ctx.beginPath(); ctx.arc(p.x, p.y, 13.5, 0, Math.PI*2);
-    ctx.lineWidth = 1; ctx.strokeStyle = "rgba(20,75,140,.55)"; ctx.stroke();
-    ctx.fillStyle = "#102b4d"; ctx.font = "600 11px Inter, sans-serif";
-    ctx.textAlign = "left"; ctx.textBaseline = "middle";
-    ctx.fillText(`R${index+1}`, p.x+16, p.y);
+
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+    ctx.fillStyle = "#1769c2";
+    ctx.fill();
+
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#fff";
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, radius + 3.5, 0, Math.PI * 2);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(20,75,140,.55)";
+    ctx.stroke();
+
+    ctx.fillStyle = "#102b4d";
+    ctx.font = "600 11px Inter, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+
+    ctx.fillText(
+      `R${index + 1}`,
+      p.x + radius + 6,
+      p.y
+    );
+
     ctx.restore();
   }
 
   function draw() {
     if (!args) return;
+
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+
     if (baseImage.complete && baseImage.naturalWidth) {
-      ctx.drawImage(baseImage, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(
+        baseImage,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
     } else {
-      ctx.fillStyle = "#f8fafc"; ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
+
     walls.forEach(drawWall);
     routers.forEach(drawRouter);
 
     if (drawPreview) {
       const a = toPixel(drawPreview.x1, drawPreview.y1);
       const b = toPixel(drawPreview.x2, drawPreview.y2);
-      ctx.save(); ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y);
-      ctx.strokeStyle = "#1559b7"; ctx.lineWidth = 3;
-      ctx.setLineDash([7,5]); ctx.stroke(); ctx.restore();
-    }
 
-    if (snapIndicator) {
       ctx.save();
-      ctx.beginPath(); ctx.arc(snapIndicator.x, snapIndicator.y, 6, 0, Math.PI*2);
-      ctx.fillStyle = "rgba(255,255,255,.95)"; ctx.fill();
-      ctx.lineWidth = 2; ctx.strokeStyle = "#0f766e"; ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.strokeStyle = "#1559b7";
+      ctx.lineWidth = 3;
+      ctx.setLineDash([7, 5]);
+      ctx.stroke();
+
       ctx.restore();
     }
   }
 
   function pointFromEvent(event) {
     const rect = canvas.getBoundingClientRect();
+
     return {
       x: (event.clientX - rect.left) * canvas.width / rect.width,
       y: (event.clientY - rect.top) * canvas.height / rect.height
@@ -386,321 +463,325 @@
   }
 
   function findRouter(point) {
-    for (let i=routers.length-1; i>=0; i--) {
+    for (let i = routers.length - 1; i >= 0; i--) {
       const rp = toPixel(routers[i][0], routers[i][1]);
-      if (Math.hypot(point.x-rp.x, point.y-rp.y) <= 17) return i;
+
+      if (
+        Math.hypot(point.x - rp.x, point.y - rp.y)
+        <= routerMarkerRadius() + 7
+      ) {
+        return i;
+      }
     }
+
     return -1;
   }
 
   function findWall(point) {
-    let best = -1, bestDistance = 13;
-    walls.forEach((wall, i) => {
-      const d = pointToSegmentDistance(point, toPixel(wall.x1,wall.y1), toPixel(wall.x2,wall.y2));
-      if (d <= bestDistance) { best = i; bestDistance = d; }
-    });
-    return best;
-  }
+    let best = -1;
+    let bestDistance = 13;
 
-  function findSelectedHandle(point) {
-    if (selectedWall === null || !walls[selectedWall]) return null;
-    const wall = walls[selectedWall];
-    const endpoints = [
-      {kind: "endpoint", endpoint: 1, point: {x: wall.x1, y: wall.y1}},
-      {kind: "endpoint", endpoint: 2, point: {x: wall.x2, y: wall.y2}}
-    ];
-    for (const item of endpoints) {
-      const p = toPixel(item.point.x, item.point.y);
-      if (Math.hypot(point.x-p.x, point.y-p.y) <= 12) return item;
-    }
-    const length = wallLength(wall);
-    if (wall.door_enabled && length > 1e-8) {
-      const half = Math.min(0.5, Number(wall.door_width || 0) / length / 2);
-      const center = clamp(Number(wall.door_center ?? 0.5), half, 1-half);
-      const handles = [
-        {kind: "opening-center", t: center},
-        {kind: "opening-edge", side: -1, t: center-half},
-        {kind: "opening-edge", side: 1, t: center+half}
-      ];
-      // Check the center handle first so overlapping handles stay predictable.
-      handles.sort((a, b) => (a.kind === "opening-center" ? -1 : 0) - (b.kind === "opening-center" ? -1 : 0));
-      for (const item of handles) {
-        const m = wallPoint(wall, item.t);
-        const p = toPixel(m.x, m.y);
-        if (Math.hypot(point.x-p.x, point.y-p.y) <= 12) return item;
+    walls.forEach((wall, i) => {
+      const d = pointToSegmentDistance(
+        point,
+        toPixel(wall.x1, wall.y1),
+        toPixel(wall.x2, wall.y2)
+      );
+
+      if (d <= bestDistance) {
+        best = i;
+        bestDistance = d;
       }
-    }
-    return null;
+    });
+
+    return best;
   }
 
   function onPointerDown(event) {
     if (!args) return;
+
     event.preventDefault();
     canvas.setPointerCapture(event.pointerId);
+
     const p = pointFromEvent(event);
-    const m = toMeters(p.x,p.y);
+    const m = toMeters(p.x, p.y);
 
     if (mode === "draw") {
       const g = geometry();
-      if (p.x < g.left || p.x > g.right || p.y < g.top || p.y > g.bottom) return;
-      const start = snapToEndpoint(m, null);
-      drawPreview = {x1:start.x, y1:start.y, x2:start.x, y2:start.y};
-      interaction = {kind:"draw", start, before:cloneState(), moved:false};
-      draw(); return;
-    }
 
-    const selectedHandle = findSelectedHandle(p);
-    if (selectedHandle) {
-      interaction = {
-        ...selectedHandle,
-        kind: selectedHandle.kind,
-        index: selectedWall,
-        start: m,
-        startPixel: p,
-        original: {...walls[selectedWall]},
-        before: cloneState(),
-        moved: false
+      if (
+        p.x < g.left ||
+        p.x > g.right ||
+        p.y < g.top ||
+        p.y > g.bottom
+      ) {
+        return;
+      }
+
+      drawPreview = {
+        x1: m.x,
+        y1: m.y,
+        x2: m.x,
+        y2: m.y
       };
+
+      interaction = {
+        kind: "draw",
+        start: m
+      };
+
+      draw();
       return;
     }
 
     const routerIndex = findRouter(p);
+
     if (routerIndex >= 0) {
       interaction = {
-        kind:"router", index:routerIndex, start:p,
-        original:[...routers[routerIndex]], before:cloneState(), moved:false
+        kind: "router",
+        index: routerIndex,
+        start: p,
+        original: [...routers[routerIndex]],
+        moved: false
       };
+
       return;
     }
 
     const wallIndex = findWall(p);
+
     if (wallIndex >= 0) {
       selectedWall = wallIndex;
+
       const wall = walls[wallIndex];
+
       interaction = {
-        kind:"wall", index:wallIndex, start:m, original:{...wall},
-        before:cloneState(), moved:false
+        kind: "wall",
+        index: wallIndex,
+        start: m,
+        original: {...wall},
+        moved: false
       };
+
       deleteButton.disabled = false;
       draw();
       return;
     }
 
     selectedWall = null;
-    interaction = {kind:"empty", moved:false};
+
+    interaction = {
+      kind: "empty",
+      moved: false
+    };
+
     deleteButton.disabled = true;
     draw();
-  }
-
-  function enforceMinimumWallLength(point, other, fallback) {
-    let dx = point.x-other.x;
-    let dy = point.y-other.y;
-    let length = Math.hypot(dx, dy);
-    const minimum = 0.2;
-    if (length >= minimum) return point;
-    if (length < 1e-8) {
-      dx = fallback.x;
-      dy = fallback.y;
-      length = Math.hypot(dx, dy) || 1;
-    }
-    return {
-      x: clamp(other.x + dx/length*minimum, 0, args.room_width),
-      y: clamp(other.y + dy/length*minimum, 0, args.room_height)
-    };
   }
 
   function onPointerMove(event) {
     if (!interaction) {
       if (mode === "select" && args) {
         const p = pointFromEvent(event);
-        const hasHandle = Boolean(findSelectedHandle(p));
-        canvas.style.cursor = (hasHandle || findRouter(p) >= 0 || findWall(p) >= 0) ? "grab" : "default";
+
+        canvas.style.cursor =
+          (findRouter(p) >= 0 || findWall(p) >= 0)
+            ? "grab"
+            : "default";
       }
+
       return;
     }
 
     event.preventDefault();
+
     const p = pointFromEvent(event);
-    const m = toMeters(p.x,p.y);
+    const m = toMeters(p.x, p.y);
+
     if (interaction.kind === "draw") {
-      const end = snapToEndpoint(m, null);
-      drawPreview.x2=end.x; drawPreview.y2=end.y;
-      interaction.moved = Math.hypot(p.x-toPixel(interaction.start.x, interaction.start.y).x,
-                                     p.y-toPixel(interaction.start.x, interaction.start.y).y) > 2;
-      draw(); return;
+      drawPreview.x2 = m.x;
+      drawPreview.y2 = m.y;
+      draw();
+      return;
     }
 
     if (interaction.kind === "router") {
-      const index=interaction.index;
-      routers[index]=[m.x,m.y];
-      interaction.moved = interaction.moved || Math.hypot(p.x-
-        toPixel(interaction.original[0], interaction.original[1]).x, p.y-
-        toPixel(interaction.original[0], interaction.original[1]).y) > 2;
-      draw(); return;
+      const index = interaction.index;
+
+      routers[index] = [m.x, m.y];
+
+      interaction.moved =
+        interaction.moved ||
+        Math.hypot(
+          p.x - interaction.start.x,
+          p.y - interaction.start.y
+        ) > 2;
+
+      draw();
+      return;
     }
 
     if (interaction.kind === "wall") {
-      const i=interaction.index, original=interaction.original;
-      let dx=m.x-interaction.start.x, dy=m.y-interaction.start.y;
-      const minDx=-Math.min(original.x1,original.x2);
-      const maxDx=args.room_width-Math.max(original.x1,original.x2);
-      const minDy=-Math.min(original.y1,original.y2);
-      const maxDy=args.room_height-Math.max(original.y1,original.y2);
-      dx=clamp(dx,minDx,maxDx); dy=clamp(dy,minDy,maxDy);
-      walls[i]={...original,x1:original.x1+dx,y1:original.y1+dy,x2:original.x2+dx,y2:original.y2+dy};
-      interaction.moved = interaction.moved || Math.hypot(p.x-
-        toPixel(interaction.start.x, interaction.start.y).x, p.y-
-        toPixel(interaction.start.x, interaction.start.y).y) > 2;
-      draw(); return;
-    }
+      const i = interaction.index;
+      const original = interaction.original;
 
-    if (interaction.kind === "endpoint") {
-      const i=interaction.index;
-      const wall={...walls[i]};
-      let target=snapToEndpoint(m, i);
-      target={x:clamp(target.x,0,args.room_width),y:clamp(target.y,0,args.room_height)};
-      if (interaction.endpoint === 1) {
-        target=enforceMinimumWallLength(target,{x:wall.x2,y:wall.y2},{x:wall.x1-wall.x2,y:wall.y1-wall.y2});
-        wall.x1=target.x; wall.y1=target.y;
-      } else {
-        target=enforceMinimumWallLength(target,{x:wall.x1,y:wall.y1},{x:wall.x2-wall.x1,y:wall.y2-wall.y1});
-        wall.x2=target.x; wall.y2=target.y;
-      }
-      normalizeDoorForWall(wall);
-      walls[i]=wall;
-      interaction.moved = interaction.moved || Math.hypot(p.x-interaction.startPixel.x,p.y-interaction.startPixel.y)>2;
-      draw(); return;
-    }
+      let dx = m.x - interaction.start.x;
+      let dy = m.y - interaction.start.y;
 
-    if (interaction.kind === "opening-center" || interaction.kind === "opening-edge") {
-      const i=interaction.index;
-      const wall={...walls[i]};
-      const length=wallLength(wall);
-      if (length < 1e-8) return;
-      const t=projectToWall(m, wall);
-      if (interaction.kind === "opening-center") {
-        const half=Number(wall.door_width || 0)/(2*length);
-        wall.door_center=clamp(t,half,1-half);
-      } else {
-        const center=Number(wall.door_center ?? 0.5);
-        const minimumHalf=Math.min(0.1,length)/(2*length);
-        if (interaction.side < 0) {
-          const leftT=clamp(t,0,Math.max(0,center-minimumHalf));
-          wall.door_width=Math.max(Math.min(0.1,length),2*(center-leftT)*length);
-        } else {
-          const rightT=clamp(t,Math.min(1,center+minimumHalf),1);
-          wall.door_width=Math.max(Math.min(0.1,length),2*(rightT-center)*length);
-        }
-      }
-      normalizeDoorForWall(wall);
-      walls[i]=wall;
-      interaction.moved = interaction.moved || Math.hypot(p.x-interaction.startPixel.x,p.y-interaction.startPixel.y)>2;
-      draw(); return;
+      const minDx = -Math.min(original.x1, original.x2);
+      const maxDx =
+        args.room_width - Math.max(original.x1, original.x2);
+
+      const minDy = -Math.min(original.y1, original.y2);
+      const maxDy =
+        args.room_height - Math.max(original.y1, original.y2);
+
+      dx = clamp(dx, minDx, maxDx);
+      dy = clamp(dy, minDy, maxDy);
+
+      walls[i] = {
+        ...original,
+        x1: original.x1 + dx,
+        y1: original.y1 + dy,
+        x2: original.x2 + dx,
+        y2: original.y2 + dy
+      };
+
+      interaction.moved =
+        interaction.moved ||
+        Math.hypot(
+          p.x - interaction.start.x,
+          p.y - interaction.start.y
+        ) > 2;
+
+      draw();
     }
   }
 
   function onPointerUp(event) {
     if (!interaction) return;
+
     event.preventDefault();
-    const finished=interaction;
-    interaction=null;
-    snapIndicator=null;
+
+    const finished = interaction;
+    interaction = null;
 
     if (finished.kind === "draw") {
       const pointerPoint = pointFromEvent(event);
-      const end=snapToEndpoint(toMeters(pointerPoint.x,pointerPoint.y), null);
-      const length=Math.hypot(end.x-finished.start.x,end.y-finished.start.y);
-      drawPreview=null;
-      snapIndicator=null;
+      const end = toMeters(pointerPoint.x, pointerPoint.y);
+
+      const length = Math.hypot(
+        end.x - finished.start.x,
+        end.y - finished.start.y
+      );
+
+      drawPreview = null;
+
       if (length >= 0.2) {
-        pushUndo(finished.before);
-        walls.push({x1:finished.start.x,y1:finished.start.y,x2:end.x,y2:end.y,
-          material:"Drywall",thickness:0.15,door_enabled:false,door_center:0.5,door_width:0.9});
-        selectedWall=walls.length-1;
-        updateButtons(); draw(); send("change");
+        walls.push({
+          x1: finished.start.x,
+          y1: finished.start.y,
+          x2: end.x,
+          y2: end.y,
+          material: "Drywall",
+          thickness: 0.15,
+          door_enabled: false,
+          door_center: 0.5,
+          door_width: 0.9
+        });
+
+        selectedWall = walls.length - 1;
+        mode = "select";
+
+        updateButtons();
+        draw();
+        send("change");
         return;
       }
-      draw(); return;
+
+      draw();
+      return;
     }
 
     if (finished.kind === "router" && finished.moved) {
-      pushUndo(finished.before); draw(); send("change"); return;
+      draw();
+      send("change");
+      return;
     }
-    if ((finished.kind === "wall" || finished.kind === "endpoint" ||
-         finished.kind === "opening-center" || finished.kind === "opening-edge") && finished.moved) {
-      pushUndo(finished.before); draw(); send("change"); return;
-    }
-    if (finished.kind === "wall" || finished.kind === "empty") {
-      draw(); send("select"); return;
-    }
-    draw();
-  }
 
-  function deleteSelectedWall() {
-    if (selectedWall === null || selectedWall < 0 || selectedWall >= walls.length) return;
-    const before=cloneState();
-    walls.splice(selectedWall,1);
-    selectedWall = walls.length ? Math.min(selectedWall,walls.length-1) : null;
-    pushUndo(before);
-    updateButtons(); draw(); send("change");
+    if (finished.kind === "wall" && finished.moved) {
+      draw();
+      send("change");
+      return;
+    }
+
+    if (
+      finished.kind === "wall" ||
+      finished.kind === "empty"
+    ) {
+      draw();
+      send("select");
+      return;
+    }
   }
 
   function updateButtons() {
-    selectButton.classList.toggle("active", mode === "select");
-    drawButton.classList.toggle("active", mode === "draw");
-    undoButton.disabled = undoStack.length === 0;
-    redoButton.disabled = redoStack.length === 0;
-    deleteButton.disabled = selectedWall === null || selectedWall < 0 || selectedWall >= walls.length;
-    if (mode === "draw") {
-      hint.textContent = "Drag to draw consecutive walls. Endpoints snap together. Select / Move or press Esc to finish.";
-    } else if (selectedWall !== null && walls[selectedWall]) {
-      hint.textContent = "Drag blue end handles to reshape. Drag a wall to move it. Enable an opening, then drag its green center or orange edges.";
-    } else {
-      hint.textContent = "Click a wall to select it. Drag its blue end handles to reshape, or drag a wall or router to move it.";
-    }
+    selectButton.classList.toggle(
+      "active",
+      mode === "select"
+    );
+
+    drawButton.classList.toggle(
+      "active",
+      mode === "draw"
+    );
+
+    deleteButton.disabled =
+      selectedWall === null ||
+      selectedWall < 0 ||
+      selectedWall >= walls.length;
+
+    hint.textContent = mode === "draw"
+      ? "Drag from one point to another to add a wall. New walls start as drywall."
+      : "Click a wall to edit it. Drag a wall or router to move it.";
   }
 
   selectButton.addEventListener("click", () => {
-    mode="select"; drawPreview=null; snapIndicator=null; interaction=null;
-    updateButtons(); draw();
+    mode = "select";
+    drawPreview = null;
+
+    updateButtons();
+    draw();
   });
 
   drawButton.addEventListener("click", () => {
-    mode="draw"; selectedWall=null; drawPreview=null; snapIndicator=null;
-    interaction=null; updateButtons(); draw(); send("select");
+    mode = "draw";
+    selectedWall = null;
+    drawPreview = null;
+
+    updateButtons();
+    draw();
+    send("select");
   });
 
-  undoButton.addEventListener("click", undo);
-  redoButton.addEventListener("click", redo);
-  deleteButton.addEventListener("click", deleteSelectedWall);
-
-  window.addEventListener("keydown", event => {
-    const target = event.target;
-    const tag = target && target.tagName ? target.tagName.toLowerCase() : "";
-    const typing = tag === "input" || tag === "textarea" || tag === "select" ||
-      (target && target.isContentEditable);
-    if (typing) return;
-
-    const key = event.key.toLowerCase();
-    const command = event.ctrlKey || event.metaKey;
-    if (command && key === "z") {
-      event.preventDefault();
-      if (event.shiftKey) redo(); else undo();
+  deleteButton.addEventListener("click", () => {
+    if (
+      selectedWall === null ||
+      selectedWall < 0 ||
+      selectedWall >= walls.length
+    ) {
       return;
     }
-    if (command && key === "y") {
-      event.preventDefault(); redo(); return;
-    }
-    if (key === "delete" || key === "backspace") {
-      if (selectedWall !== null) { event.preventDefault(); deleteSelectedWall(); }
-      return;
-    }
-    if (key === "escape") {
-      event.preventDefault();
-      mode="select"; selectedWall=null; interaction=null;
-      drawPreview=null; snapIndicator=null;
-      updateButtons(); draw(); send("select");
-    }
+
+    walls.splice(selectedWall, 1);
+
+    selectedWall = walls.length
+      ? Math.min(selectedWall, walls.length - 1)
+      : null;
+
+    updateButtons();
+    draw();
+    send("change");
   });
 
   canvas.addEventListener("pointerdown", onPointerDown);
@@ -709,37 +790,82 @@
   canvas.addEventListener("pointercancel", onPointerUp);
 
   function applyRender(data) {
-    const incomingWalls=(data.walls || []).map(w=>({...w}));
-    const incomingRouters=(data.routers || []).map(p=>[Number(p[0]),Number(p[1])]);
+    args = data;
 
-    // Sidebar edits happen in Python. Detect those external changes and add the
-    // previous canvas state to history so they can also be undone here.
-    if (args !== null && stateGeometrySignature(walls, routers) !==
-        stateGeometrySignature(incomingWalls, incomingRouters)) {
-      pushUndo(cloneState());
+    walls = (data.walls || []).map(w => ({...w}));
+
+    routers = (data.routers || []).map(
+      p => [Number(p[0]), Number(p[1])]
+    );
+
+    selectedWall =
+      Number.isInteger(data.selected_wall) &&
+      data.selected_wall >= 0 &&
+      data.selected_wall < walls.length
+        ? data.selected_wall
+        : null;
+
+    canvas.width = data.canvas_width;
+    canvas.height = data.canvas_height;
+
+    canvas.style.width = "100%";
+    canvas.style.height = "auto";
+
+    if (
+      data.background_image &&
+      data.background_image !== imageSource
+    ) {
+      imageSource = data.background_image;
+      baseImage = new Image();
+
+      baseImage.onload = draw;
+
+      baseImage.src =
+        "data:image/png;base64," + imageSource;
     }
 
-    args=data;
-    walls=incomingWalls;
-    routers=incomingRouters;
-    selectedWall = Number.isInteger(data.selected_wall) && data.selected_wall>=0 && data.selected_wall<walls.length
-      ? data.selected_wall : null;
-    canvas.width=data.canvas_width; canvas.height=data.canvas_height;
-    cssWidth=data.canvas_width; cssHeight=data.canvas_height;
-    canvas.style.width="100%"; canvas.style.height="auto";
-    if (data.background_image && data.background_image !== imageSource) {
-      imageSource=data.background_image;
-      baseImage=new Image();
-      baseImage.onload=draw;
-      baseImage.src="data:image/png;base64,"+imageSource;
-    }
-    updateButtons(); draw(); setFrameHeight();
+    updateButtons();
+    draw();
+
+    requestAnimationFrame(setFrameHeight);
   }
 
-  window.addEventListener("message", event => {
-    if (event.data && event.data.type === "streamlit:render") applyRender(event.data.args);
+  // Keep the iframe height synchronized when the Streamlit column
+  // or browser viewport changes size.
+  const editorRoot = document.querySelector(".editor");
+
+  if (
+    typeof ResizeObserver !== "undefined" &&
+    editorRoot
+  ) {
+    const resizeObserver = new ResizeObserver(() => {
+      requestAnimationFrame(setFrameHeight);
+    });
+
+    resizeObserver.observe(editorRoot);
+  }
+
+  window.addEventListener("resize", () => {
+    requestAnimationFrame(setFrameHeight);
   });
-  window.parent.postMessage({isStreamlitMessage:true,type:"streamlit:componentReady",apiVersion:1},"*");
+
+  window.addEventListener("message", event => {
+    if (
+      event.data &&
+      event.data.type === "streamlit:render"
+    ) {
+      applyRender(event.data.args);
+    }
+  });
+
+  window.parent.postMessage(
+    {
+      isStreamlitMessage: true,
+      type: "streamlit:componentReady",
+      apiVersion: 1
+    },
+    "*"
+  );
 })();
 </script>
 </body>
