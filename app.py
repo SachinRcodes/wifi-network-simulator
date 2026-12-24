@@ -941,6 +941,8 @@ if "canvas_version" not in st.session_state:
     st.session_state.canvas_version = 0
 if "selected_wall_index" not in st.session_state:
     st.session_state.selected_wall_index = None
+if "editor_mode" not in st.session_state:
+    st.session_state.editor_mode = "select"
 if "last_editor_event_seq" not in st.session_state:
     st.session_state.last_editor_event_seq = -1
 if "optimization_result" not in st.session_state:
@@ -1324,6 +1326,7 @@ editor_result = floorplan_editor(
     background_image=background_image_b64,
     materials=MATERIALS,
     selected_wall=st.session_state.selected_wall_index,
+    editor_mode=st.session_state.editor_mode,
     key="wifi-floorplan-editor",
 )
 
@@ -1333,6 +1336,9 @@ if isinstance(editor_result, dict):
     if event_seq != st.session_state.last_editor_event_seq:
         st.session_state.last_editor_event_seq = event_seq
         event_type = editor_result.get("type")
+        incoming_mode = editor_result.get("editor_mode", st.session_state.editor_mode)
+        if incoming_mode in ("select", "draw"):
+            st.session_state.editor_mode = incoming_mode
         incoming_walls = [normalize_wall(w) for w in editor_result.get("walls", [])]
         incoming_routers = editor_result.get("routers", [])
         selected_from_canvas = editor_result.get("selected_wall")
@@ -1450,9 +1456,9 @@ with summary_right:
 # ============================================================
 # ADVANCED ANALYSIS TABS
 # ============================================================
-tab_performance, tab_sinr, tab_optimizer, tab_validation, tab_measurements, tab_experiments, tab_model = st.tabs([
+tab_performance, tab_sinr, tab_optimizer, tab_validation, tab_measurements, tab_model = st.tabs([
     "Performance analysis", "SINR and channels", "Router optimization",
-    "Robustness testing", "Measurement validation", "Model experiments", "Model details",
+    "Robustness testing", "Measurement validation", "Model details",
 ])
 
 with tab_performance:
@@ -1461,6 +1467,8 @@ with tab_performance:
     fig_cov, ax_cov = plt.subplots(figsize=(9, 4.8))
     heat = ax_cov.imshow(combined_signal, extent=[0, room_width, 0, room_height], origin="lower",
                          cmap="RdYlGn", vmin=-100, vmax=-30, aspect="auto")
+    fig_cov.colorbar(heat, ax=ax_cov, label="Received signal strength (dBm)",
+                     fraction=0.046, pad=0.04)
     if np.min(combined_signal) <= threshold <= np.max(combined_signal):
         ax_cov.contour(X, Y, combined_signal, levels=[threshold], colors="black", linewidths=1.4)
     for wall in st.session_state.wall_segments:
@@ -1984,352 +1992,6 @@ with tab_measurements:
             result_frame.to_csv(index=False), file_name="wifi_measurement_validation_results.csv",
             mime="text/csv",
         )
-
-with tab_experiments:
-    st.subheader("Original assignment experiments")
-    st.caption("These five controlled experiments hold the current floor plan and all unlisted settings fixed. The fixed 12 dB / 6 dB wall-loss test is intentionally separate from the app's material-and-thickness model.")
-    exp_walls = st.session_state.wall_segments
-    exp_wall_options = list(range(len(exp_walls)))
-    exp_door_options = [i for i, wall in enumerate(exp_walls) if wall["door_enabled"] and wall["door_width"] > 0]
-    exp_controls = st.columns(3)
-    with exp_controls[0]:
-        exp_remove_wall = st.selectbox(
-            "Experiment 4: wall to remove", exp_wall_options,
-            format_func=lambda i: f"Wall {i + 1} ({exp_walls[i]['material']})",
-            disabled=not exp_wall_options, key="required_exp_remove_wall",
-        ) if exp_wall_options else None
-    with exp_controls[1]:
-        exp_door_wall = st.selectbox(
-            "Experiment 5: doorway wall", exp_door_options,
-            format_func=lambda i: f"Wall {i + 1} ({exp_walls[i]['material']})",
-            disabled=not exp_door_options, key="required_exp_door_wall",
-        ) if exp_door_options else None
-    with exp_controls[2]:
-        exp_router_index = st.selectbox(
-            "Router to move into doorway", list(range(router_count)),
-            format_func=lambda i: f"Router {i + 1}", key="required_exp_router",
-        )
-
-    if st.button("Run all five required experiments", type="primary", key="run_required_experiments"):
-        rows = []
-        def add_experiment_row(name, baseline_label, modified_label, baseline_metrics, modified_metrics):
-            rows.append({
-                "Experiment": name,
-                "Baseline": baseline_label,
-                "Modified": modified_label,
-                "Baseline coverage (%)": baseline_metrics["coverage"],
-                "Modified coverage (%)": modified_metrics["coverage"],
-                "Change (percentage points)": modified_metrics["coverage"] - baseline_metrics["coverage"],
-                "Baseline mean SINR (dB)": baseline_metrics["mean_sinr"],
-                "Modified mean SINR (dB)": modified_metrics["mean_sinr"],
-            })
-
-        # 1. Transmit power 20 -> 14 dBm.
-        base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency, 20.0,
-                                           path_loss_exponent, threshold, wall_loss_scale,
-                                           active_channels, noise_floor_dbm)
-        changed = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency, 14.0,
-                                              path_loss_exponent, threshold, wall_loss_scale,
-                                              active_channels, noise_floor_dbm)
-        add_experiment_row("1. Reduce transmit power", "20 dBm", "14 dBm", base, changed)
-
-        # 2. Fixed per-wall attenuation 12 -> 6 dB (assignment experiment).
-        base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
-                                           transmit_power, path_loss_exponent, threshold,
-                                           wall_loss_scale, active_channels, noise_floor_dbm,
-                                           wall_loss_override_db=12.0)
-        changed = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
-                                              transmit_power, path_loss_exponent, threshold,
-                                              wall_loss_scale, active_channels, noise_floor_dbm,
-                                              wall_loss_override_db=6.0)
-        add_experiment_row("2. Reduce fixed wall loss", "12 dB per wall crossing", "6 dB per wall crossing", base, changed)
-
-        # 3. Path-loss exponent 3.5 -> 3.0.
-        base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
-                                           transmit_power, 3.5, threshold, wall_loss_scale,
-                                           active_channels, noise_floor_dbm)
-        changed = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
-                                              transmit_power, 3.0, threshold, wall_loss_scale,
-                                              active_channels, noise_floor_dbm)
-        add_experiment_row("3. Reduce path-loss exponent", "n = 3.5", "n = 3.0", base, changed)
-
-        # 4. Remove a selected wall.
-        if exp_remove_wall is not None:
-            base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
-                                               transmit_power, path_loss_exponent, threshold,
-                                               wall_loss_scale, active_channels, noise_floor_dbm)
-            remaining_walls = [wall for i, wall in enumerate(exp_walls) if i != exp_remove_wall]
-            changed = evaluate_experiment_metrics(X, Y, active_positions, remaining_walls, frequency,
-                                                  transmit_power, path_loss_exponent, threshold,
-                                                  wall_loss_scale, active_channels, noise_floor_dbm)
-            add_experiment_row("4. Remove one wall", f"All {len(exp_walls)} walls", f"Remove wall {exp_remove_wall + 1}", base, changed)
-
-        # 5. Move a selected router to the center of a configured door opening.
-        if exp_door_wall is not None:
-            door_wall = exp_walls[exp_door_wall]
-            door_point = (
-                door_wall["x1"] + door_wall["door_center"] * (door_wall["x2"] - door_wall["x1"]),
-                door_wall["y1"] + door_wall["door_center"] * (door_wall["y2"] - door_wall["y1"]),
-            )
-            moved_positions = list(active_positions)
-            moved_positions[int(exp_router_index)] = door_point
-            base = evaluate_experiment_metrics(X, Y, active_positions, exp_walls, frequency,
-                                               transmit_power, path_loss_exponent, threshold,
-                                               wall_loss_scale, active_channels, noise_floor_dbm)
-            changed = evaluate_experiment_metrics(X, Y, moved_positions, exp_walls, frequency,
-                                                  transmit_power, path_loss_exponent, threshold,
-                                                  wall_loss_scale, active_channels, noise_floor_dbm)
-            add_experiment_row("5. Move a router into a doorway", f"Original router position", f"Router {exp_router_index + 1} at ({door_point[0]:.2f}, {door_point[1]:.2f}) m", base, changed)
-
-        st.session_state.required_experiments_result = rows
-        st.session_state.required_experiments_signature = json.dumps({
-            "network": current_analysis_signature,
-            "remove_wall": exp_remove_wall,
-            "door_wall": exp_door_wall,
-            "router_index": int(exp_router_index),
-        }, sort_keys=True, separators=(",", ":"))
-
-    current_required_experiments_signature = json.dumps({
-        "network": current_analysis_signature,
-        "remove_wall": exp_remove_wall,
-        "door_wall": exp_door_wall,
-        "router_index": int(exp_router_index),
-    }, sort_keys=True, separators=(",", ":"))
-    if (st.session_state.required_experiments_result is not None
-            and st.session_state.get("required_experiments_signature") != current_required_experiments_signature):
-        st.session_state.required_experiments_result = None
-        st.session_state.required_experiments_signature = None
-    required_results = st.session_state.required_experiments_result
-    if required_results:
-        st.dataframe(pd.DataFrame(required_results).round(2), use_container_width=True, hide_index=True)
-        st.download_button(
-            "Download five-experiment results (CSV)",
-            pd.DataFrame(required_results).to_csv(index=False),
-            file_name="wifi_required_experiments.csv", mime="text/csv",
-        )
-        if len(required_results) < 5:
-            st.warning("Experiments 4 and/or 5 were skipped because the current floor plan needs at least one wall or a wall with an enabled opening. Add/select those features and rerun.")
-
-    st.divider()
-    st.subheader("Frequency-band comparison")
-    st.write("Compare 2.4 GHz and 5 GHz using the same room, walls, router positions, and radio assumptions.")
-    if st.button("Compare frequency bands", key="compare_frequency"):
-        with st.spinner("Calculating both frequency bands…"):
-            comparison = {}
-            for freq in (2400, 5000):
-                freq_powers = compute_router_power_grid(
-                    X, Y, active_positions, st.session_state.wall_segments,
-                    freq, transmit_power, path_loss_exponent, wall_loss_scale,
-                )
-                freq_signal = combine_signal_strength(freq_powers)
-                freq_channels = CHANNEL_SETS[freq][:router_count]
-                freq_sinr = calculate_sinr(freq_powers, freq_channels, noise_floor_dbm)
-                comparison[freq] = {
-                    "coverage": coverage_percentage(freq_signal, threshold),
-                    "weakest": float(np.min(freq_signal)),
-                    "strongest": float(np.max(freq_signal)),
-                    "average_sinr": float(np.mean(freq_sinr)),
-                }
-        st.session_state.frequency_result = comparison
-    if st.session_state.frequency_result:
-        freq_rows = []
-        for freq in (2400, 5000):
-            row = st.session_state.frequency_result[freq]
-            freq_rows.append({"Band": f"{freq / 1000:.1f} GHz",
-                              "Coverage (%)": f"{row['coverage']:.2f}",
-                              "Strongest (dBm)": f"{row['strongest']:.2f}",
-                              "Weakest (dBm)": f"{row['weakest']:.2f}",
-                              "Mean SINR (dB)": f"{row['average_sinr']:.2f}"})
-        st.dataframe(freq_rows, use_container_width=True, hide_index=True)
-    else:
-        st.info("Run the comparison to see the effect of frequency on this floor plan.")
-
-    st.divider()
-    st.subheader("Reference-model comparison: ITU-R P.1238-13")
-    st.write("Compare the app's explicit material-and-thickness wall model with the ITU-R site-general office reference models. The ITU reference implicitly represents typical same-floor indoor effects, so the drawn walls are not added again in those two comparison curves.")
-    if st.button("Compare current model with ITU-R office references", key="compare_itu_p1238"):
-        current_reference_metrics = evaluate_experiment_metrics(
-            X, Y, active_positions, st.session_state.wall_segments, frequency,
-            transmit_power, path_loss_exponent, threshold, wall_loss_scale,
-            active_channels, noise_floor_dbm,
-        )
-        itu_results = {"Current material-aware model": current_reference_metrics}
-        itu_details = {}
-        for environment in ("Office LoS", "Office NLoS"):
-            itu_power_grids, sigma_value, distance_range, valid_mask = compute_itu_p1238_power_grid(
-                X, Y, active_positions, frequency, transmit_power, environment,
-            )
-            itu_signal = combine_signal_strength(itu_power_grids)
-            itu_sinr = calculate_sinr(itu_power_grids, active_channels, noise_floor_dbm)
-            if np.any(valid_mask):
-                itu_results[environment] = {
-                    "coverage": coverage_percentage(itu_signal[valid_mask], threshold),
-                    "mean_sinr": float(np.mean(itu_sinr[valid_mask])),
-                    "minimum_sinr": float(np.min(itu_sinr[valid_mask])),
-                    "mean_signal": float(np.mean(itu_signal[valid_mask])),
-                    "valid_area_percent": float(np.mean(valid_mask) * 100.0),
-                }
-            else:
-                itu_results[environment] = {
-                    "coverage": float("nan"), "mean_sinr": float("nan"),
-                    "minimum_sinr": float("nan"), "mean_signal": float("nan"),
-                    "valid_area_percent": 0.0,
-                }
-            itu_details[environment] = {"sigma_db": sigma_value, "distance_range_m": distance_range}
-        st.session_state.itu_p1238_result = {"results": itu_results, "details": itu_details,
-                                             "frequency_mhz": int(frequency), "threshold": float(threshold)}
-    itu_saved = st.session_state.get("itu_p1238_result")
-    if itu_saved:
-        itu_rows = []
-        for name, values in itu_saved["results"].items():
-            extra = ""
-            if name in itu_saved["details"]:
-                info = itu_saved["details"][name]
-                extra = f"σ={info['sigma_db']:.2f} dB; valid distance {info['distance_range_m'][0]:.0f}–{info['distance_range_m'][1]:.0f} m"
-            itu_rows.append({"Model": name, "Coverage within valid range (%)": f"{values['coverage']:.2f}",
-                             "In-range floor area (%)": f"{values.get('valid_area_percent', 100.0):.1f}",
-                             "Mean signal (dBm)": f"{values['mean_signal']:.2f}",
-                             "Mean SINR (dB)": f"{values['mean_sinr']:.2f}", "Reference details": extra})
-        st.dataframe(itu_rows, use_container_width=True, hide_index=True)
-        st.caption("The ITU office LoS/NLoS curves shown here use median path loss. The listed σ values are the recommendation's shadow-fading standard deviations; this comparison does not draw random ITU shadowing samples. Coefficients are only used within their stated distance ranges. This comparison is not a validation of the app's material-specific model.")
-        st.markdown("Source: [ITU-R Recommendation P.1238-13 (September 2025)](https://www.itu.int/rec/R-REC-P.1238/en).")
-
-    st.divider()
-    st.subheader("Wall attenuation sensitivity")
-    st.write("This experiment scales every wall's attenuation while keeping its material, thickness, opening, and router layout fixed.")
-    if st.button("Run wall attenuation sensitivity", key="wall_sensitivity"):
-        sensitivity = {}
-        for factor in (0.5, 1.0, 1.5, 2.0):
-            test_powers = compute_router_power_grid(
-                X, Y, active_positions, st.session_state.wall_segments,
-                frequency, transmit_power, path_loss_exponent, factor,
-            )
-            sensitivity[factor] = coverage_percentage(combine_signal_strength(test_powers), threshold)
-        st.session_state.wall_sensitivity_result = sensitivity
-    if st.session_state.get("wall_sensitivity_result"):
-        sens = st.session_state.wall_sensitivity_result
-        rows = [{"Wall loss scale": f"{k:.1f}×", "Coverage (%)": f"{v:.2f}"}
-                for k, v in sens.items()]
-        st.dataframe(rows, use_container_width=True, hide_index=True)
-
-    if st.button("Compare material-only and thickness-aware wall loss", key="compare_thickness_models"):
-        reference_walls = []
-        for wall in st.session_state.wall_segments:
-            reference_wall = dict(wall)
-            reference_wall["thickness"] = MATERIALS[wall["material"]]["reference_thickness_m"]
-            reference_walls.append(reference_wall)
-        reference_powers = compute_router_power_grid(
-            X, Y, active_positions, reference_walls, frequency,
-            transmit_power, path_loss_exponent, wall_loss_scale,
-        )
-        actual_powers = compute_router_power_grid(
-            X, Y, active_positions, st.session_state.wall_segments, frequency,
-            transmit_power, path_loss_exponent, wall_loss_scale,
-        )
-        st.session_state.thickness_model_result = {
-            "material_only": coverage_percentage(combine_signal_strength(reference_powers), threshold),
-            "thickness_aware": coverage_percentage(combine_signal_strength(actual_powers), threshold),
-        }
-    if st.session_state.get("thickness_model_result"):
-        model_result = st.session_state.thickness_model_result
-        st.dataframe([
-            {"Wall model": "Material-only reference thickness", "Coverage (%)": f"{model_result['material_only']:.2f}"},
-            {"Wall model": "Actual wall thickness", "Coverage (%)": f"{model_result['thickness_aware']:.2f}"},
-        ], use_container_width=True, hide_index=True)
-
-    st.divider()
-    st.subheader("Path-loss exponent sensitivity")
-    if st.button("Run path-loss exponent experiment", key="pathloss_sensitivity"):
-        exponent_results = {}
-        for exponent_value in (2.0, 3.0, 3.5, 4.0):
-            test_powers = compute_router_power_grid(
-                X, Y, active_positions, st.session_state.wall_segments,
-                frequency, transmit_power, exponent_value, wall_loss_scale,
-            )
-            exponent_results[exponent_value] = coverage_percentage(
-                combine_signal_strength(test_powers), threshold
-            )
-        st.session_state.pathloss_sensitivity_result = exponent_results
-    if st.session_state.get("pathloss_sensitivity_result"):
-        exponent_rows = [{"Path-loss exponent": f"{k:.1f}", "Coverage (%)": f"{v:.2f}"}
-                         for k, v in st.session_state.pathloss_sensitivity_result.items()]
-        st.dataframe(exponent_rows, use_container_width=True, hide_index=True)
-
-    st.divider()
-    st.subheader("Building size and router-count comparison")
-    st.caption("The current floor plan is scaled proportionally to create compact, current-size, and expanded scenarios. Wall geometry and router positions scale with the room; wall materials and thicknesses remain unchanged.")
-    benchmark_cols = st.columns(2)
-    with benchmark_cols[0]:
-        size_trials = st.slider("Trials per scenario", 5, 30, 10, 5, key="size_benchmark_trials")
-    with benchmark_cols[1]:
-        size_shadowing_sd = st.slider("Shadowing SD (dB)", 0.0, 10.0, 4.0, 0.5, key="size_benchmark_sd")
-    if st.button("Compare building sizes and router counts", key="size_benchmark"):
-        benchmark = {}
-        size_scenarios = [("Small (0.75×)", 0.75), ("Medium (1.00×)", 1.0), ("Large (1.25×)", 1.25)]
-        base_positions = st.session_state.router_positions
-        base_walls = st.session_state.wall_segments
-        for size_label, factor in size_scenarios:
-            scaled_walls = [
-                make_wall(
-                    w["x1"] * factor, w["y1"] * factor,
-                    w["x2"] * factor, w["y2"] * factor,
-                    material=w["material"], thickness=w["thickness"],
-                    door_enabled=w["door_enabled"], door_center=w["door_center"],
-                    door_width=w["door_width"] * factor,
-                )
-                for w in base_walls
-            ]
-            scaled_positions = [(x0 * factor, y0 * factor) for x0, y0 in base_positions]
-            scenario_rows = {}
-            for count in (1, 2, 3):
-                scenario_rows[count] = run_monte_carlo(
-                    scaled_positions[:count], scaled_walls,
-                    room_width * factor, room_height * factor,
-                    frequency, transmit_power, path_loss_exponent, threshold,
-                    wall_loss_scale, st.session_state.channel_assignments[:count],
-                    noise_floor_dbm, size_shadowing_sd, size_trials,
-                    seed=3000 + int(factor * 100),
-                    distribution=shadowing_distribution,
-                    spatial_mode=shadowing_spatial_mode,
-                    smoothing_sigma_m=shadowing_smoothing_sigma_m,
-                )
-            benchmark[size_label] = scenario_rows
-        st.session_state.building_size_benchmark = {
-            "results": benchmark, "trials": size_trials, "sd": size_shadowing_sd,
-            "distribution": shadowing_distribution,
-            "spatial_mode": shadowing_spatial_mode,
-            "smoothing_sigma_m": float(shadowing_smoothing_sigma_m),
-        }
-    if st.session_state.get("building_size_benchmark"):
-        benchmark = st.session_state.building_size_benchmark
-        benchmark_pattern = (
-            f"Gaussian-smoothed (σ = {benchmark['smoothing_sigma_m']:.2f} m)"
-            if benchmark.get("spatial_mode") == "Gaussian-smoothed (spatially correlated)"
-            else "independent"
-        )
-        st.caption(
-            f"Showing saved results from {benchmark['trials']} trials per scenario, "
-            f"shadowing SD {benchmark['sd']:.1f} dB, {benchmark.get('distribution', 'Gaussian (normal)')}, "
-            f"{benchmark_pattern}. Change settings and rerun to refresh."
-        )
-        size_rows = []
-        for size_label in ("Small (0.75×)", "Medium (1.00×)", "Large (1.25×)"):
-            for count in (1, 2, 3):
-                data = benchmark["results"][size_label][count]
-                coverage_summary = summarize_trials(data["coverage"])
-                size_rows.append({
-                    "Building": size_label,
-                    "Routers": count,
-                    "Mean coverage (%)": f"{coverage_summary['mean']:.2f}",
-                    "Median coverage (%)": f"{coverage_summary['median']:.2f}",
-                    "Coverage SD (pp)": f"{coverage_summary['sd']:.2f}",
-                    "5th percentile (%)": f"{coverage_summary['p5']:.2f}",
-                    "95% CI for mean (%)": f"[{coverage_summary['ci_low']:.2f}, {coverage_summary['ci_high']:.2f}]",
-                    "Best (%)": f"{coverage_summary['maximum']:.2f}",
-                    "Worst (%)": f"{coverage_summary['minimum']:.2f}",
-                    "Mean SINR (dB)": f"{np.mean(data['mean_sinr']):.2f}",
-                })
-        st.dataframe(size_rows, use_container_width=True, hide_index=True)
 
 with tab_model:
     st.subheader("Model assumptions and interpretation")
