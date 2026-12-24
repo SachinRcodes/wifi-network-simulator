@@ -1,10 +1,16 @@
-
 """Streamlit custom component for the Wi-Fi floor-plan editor."""
-
 from pathlib import Path
+
 import streamlit.components.v1 as components
 
 _COMPONENT_DIR = (Path(__file__).resolve().parent / "frontend").resolve()
+_INDEX_FILE = _COMPONENT_DIR / "index.html"
+
+if not _INDEX_FILE.is_file():
+    raise FileNotFoundError(
+        "Wi-Fi floor-plan component frontend was not found. "
+        f"Expected index.html at: {_INDEX_FILE}"
+    )
 
 _floorplan_component = components.declare_component(
     "wifi_floorplan_editor",
@@ -27,8 +33,10 @@ def floorplan_editor(
     background_image,
     materials,
     selected_wall=None,
+    editor_mode="select",
     key="wifi-floorplan-editor",
 ):
+    """Render the editor and return the most recent frontend interaction."""
     return _floorplan_component(
         walls=walls,
         routers=routers,
@@ -43,6 +51,7 @@ def floorplan_editor(
         background_image=background_image,
         materials=materials,
         selected_wall=selected_wall,
+        editor_mode=editor_mode,
         key=key,
         default=None,
         width=int(canvas_width),
